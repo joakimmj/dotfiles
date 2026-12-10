@@ -176,12 +176,6 @@ Stash dirty worktree on rebase (pops stash afterwards)
 
 ### Shortcuts
 
-Add shortcut for github (e.g. `git clone gh:joakimmj/dotfiles`)
-``` tangle:~/.config/git/config
-[url "git@github.com:"]
-    insteadOf = "gh:"
-```
-
 Add shortcut for cloning my own repos (e.g. `git clone me:dotfiles`)
 ``` tangle:~/.config/git/config
 [url "git@github.com:joakimmj/"]
