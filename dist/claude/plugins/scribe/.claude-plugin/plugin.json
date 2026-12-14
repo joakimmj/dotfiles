@@ -1,0 +1,9 @@
+{
+  "name": "scribe",
+  "version": "1.0.0",
+  "description": "Note-taking skills: handover (session snapshot) and study-notes (Zettelkasten notes).",
+  "author": {
+    "name": "zero_ir",
+    "email": "joakim@myrvoll.dev"
+  }
+}

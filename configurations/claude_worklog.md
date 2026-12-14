@@ -1,0 +1,1265 @@
+---
+created: 2026-12-14
+tool: claude
+tags: [ai, plugin, worklog, sqlite]
+---
+<!-- SYNAPSES -->
+- **up:** [claude_config](claude_config.md)
+***
+<!-- /SYNAPSES -->
+
+# Claude plugin: worklog
+
+<!-- TOC -->
+- [Model](#model)
+- [Install](#install)
+- [Usage](#usage)
+- [Plugin manifest](#plugin-manifest)
+- [CLI](#cli)
+- [Skills](#skills)
+  - [Reference skill](#reference-skill)
+  - [Start](#start)
+  - [Resume](#resume)
+  - [Checkpoint](#checkpoint)
+- [Tests](#tests)
+<!-- /TOC -->
+
+Durable, searchable memory for work that spans folders and outlives one Claude
+session's context. A single-file Python CLI (stdlib only) over SQLite + FTS5, and
+manual skills that drive it. Work is stored explicitly — nothing is captured by
+hooks — so a fresh session can pick up exactly where an earlier one stopped.
+
+## Model
+
+```text
+session  S<n>  title, status (open|paused|done|archived), share_context, summary
+ └─ task T<n>  title, status (todo|active|blocked|done), summary
+     └─ workspace W<n>  kind (dir|repo|worktree), path, git remote, branch, note
+log      L<n>  belongs to a session, optionally a task
+               kind (note|decision|blocker|next|done|ref), topic, content,
+               claude_session, host, resolved_at
+```
+
+* **share_context** — when resuming one task, also show sibling tasks' logs.
+  Off by default: unrelated tasks in one session do not pollute each other.
+* **next / blocker** logs are *open items*: shown first on resume until resolved
+  (`worklog resolve L<n>`) or their task is marked `done`.
+* **workspaces** store git remote + branch, not just the path. On resume each is
+  checked live: path missing → `MISSING`, branch switched → `now on <branch>`.
+* **database** — global, not per-repo, since one session spans repos:
+  `$WORKLOG_DB`, else `${XDG_DATA_HOME:-~/.local/share}/worklog/worklog.db`.
+  Outside the plugin dir, so it survives reinstalls. `worklog path` prints it.
+
+Schema changes go in a new `MIGRATIONS` entry; `PRAGMA user_version` tracks what
+ran.
+
+## Install
+
+From the `joakimmj` marketplace (see [claude_config](claude_config.md)):
+
+* `/plugin install worklog@joakimmj`
+
+Bump `version` in the [plugin manifest](#plugin-manifest) on every change, then
+`/plugin marketplace update joakimmj` and `/plugin update worklog@joakimmj`.
+
+## Usage
+
+```text
+/worklog:start <title>          # new session + task, register cwd
+/worklog:resume [S<n>|T<n>|text] # load context into a fresh Claude session
+/worklog:checkpoint [T<n>]      # distil this conversation into log lines
+```
+
+Outside Claude, run the CLI directly:
+
+```sh
+alias worklog='python3 ~/dev/dotfiles/dist/claude/plugins/worklog/bin/worklog'
+worklog session ls
+worklog log T3 -k next -t api "Wire refresh endpoint"
+worklog search "refresh*"
+worklog resume T3
+```
+
+## Plugin manifest
+
+```json tangle:~/.claude/plugins/worklog/.claude-plugin/plugin.json
+{
+  "name": "worklog",
+  "version": "0.1.0",
+  "description": "Durable session/task/workspace/log memory (SQLite + FTS5) to resume work across Claude sessions and folders.",
+  "author": {
+    "name": "zero_ir",
+    "email": "joakim@myrvoll.dev"
+  }
+}
+```
+
+## CLI
+
+Single file, Python stdlib only (needs SQLite with FTS5 — stock CPython builds
+have it). `--json` on any command gives machine-readable output.
+
+`log` accepts the content as trailing words, a quoted string, or stdin (`-` or no
+content). argparse fills the optional content positional *before* it reads later
+options, so words after `-k/-t` end up as "unknown" extras — `main` reattaches
+them.
+
+```python tangle:~/.claude/plugins/worklog/bin/worklog
+#!/usr/bin/env python3
+"""worklog: durable session/task/workspace/log memory for Claude sessions."""
+
+import argparse
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+SESSION_STATUS = ("open", "paused", "done", "archived")
+TASK_STATUS = ("todo", "active", "blocked", "done")
+LOG_KINDS = ("note", "decision", "blocker", "next", "done", "ref")
+PREFIX = {"session": "S", "task": "T", "log": "L", "workspace": "W"}
+
+
+def db_path():
+    if os.environ.get("WORKLOG_DB"):
+        return Path(os.environ["WORKLOG_DB"]).expanduser()
+    base = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share"
+    return Path(base) / "worklog" / "worklog.db"
+
+
+# --- schema -----------------------------------------------------------------
+
+MIGRATIONS = [
+    """
+    CREATE TABLE sessions (
+      id INTEGER PRIMARY KEY,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open',
+      share_context INTEGER NOT NULL DEFAULT 0,
+      summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE tasks (
+      id INTEGER PRIMARY KEY,
+      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'todo',
+      summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE workspaces (
+      id INTEGER PRIMARY KEY,
+      task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      path TEXT NOT NULL,
+      repo_remote TEXT,
+      branch TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (task_id, path)
+    );
+    CREATE TABLE logs (
+      id INTEGER PRIMARY KEY,
+      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'note',
+      topic TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      claude_session TEXT,
+      host TEXT,
+      resolved_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX logs_session ON logs(session_id, created_at);
+    CREATE INDEX logs_task ON logs(task_id, created_at);
+    CREATE INDEX tasks_session ON tasks(session_id);
+
+    CREATE VIRTUAL TABLE search_fts USING fts5(
+      entity UNINDEXED, ref_id UNINDEXED, session_id UNINDEXED,
+      title, topic, content, tokenize = 'porter unicode61'
+    );
+
+    CREATE TRIGGER sessions_ai AFTER INSERT ON sessions BEGIN
+      INSERT INTO search_fts(entity, ref_id, session_id, title, topic, content)
+      VALUES ('session', new.id, new.id, new.title, '', new.summary);
+    END;
+    CREATE TRIGGER sessions_au AFTER UPDATE OF title, summary ON sessions BEGIN
+      UPDATE search_fts SET title = new.title, content = new.summary
+      WHERE entity = 'session' AND ref_id = new.id;
+    END;
+    CREATE TRIGGER sessions_ad AFTER DELETE ON sessions BEGIN
+      DELETE FROM search_fts WHERE entity = 'session' AND ref_id = old.id;
+    END;
+
+    CREATE TRIGGER tasks_ai AFTER INSERT ON tasks BEGIN
+      INSERT INTO search_fts(entity, ref_id, session_id, title, topic, content)
+      VALUES ('task', new.id, new.session_id, new.title, '', new.summary);
+    END;
+    CREATE TRIGGER tasks_au AFTER UPDATE OF title, summary ON tasks BEGIN
+      UPDATE search_fts SET title = new.title, content = new.summary
+      WHERE entity = 'task' AND ref_id = new.id;
+    END;
+    CREATE TRIGGER tasks_ad AFTER DELETE ON tasks BEGIN
+      DELETE FROM search_fts WHERE entity = 'task' AND ref_id = old.id;
+    END;
+
+    CREATE TRIGGER logs_ai AFTER INSERT ON logs BEGIN
+      INSERT INTO search_fts(entity, ref_id, session_id, title, topic, content)
+      VALUES ('log', new.id, new.session_id, '', new.topic, new.content);
+    END;
+    CREATE TRIGGER logs_au AFTER UPDATE OF topic, content ON logs BEGIN
+      UPDATE search_fts SET topic = new.topic, content = new.content
+      WHERE entity = 'log' AND ref_id = new.id;
+    END;
+    CREATE TRIGGER logs_ad AFTER DELETE ON logs BEGIN
+      DELETE FROM search_fts WHERE entity = 'log' AND ref_id = old.id;
+    END;
+    """,
+]
+
+
+def connect(path=None):
+    path = Path(path) if path else db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    migrate(conn)
+    return conn
+
+
+def migrate(conn):
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    for i, sql in enumerate(MIGRATIONS[version:], start=version + 1):
+        with conn:
+            conn.executescript(sql)
+            conn.execute(f"PRAGMA user_version = {i}")
+
+
+# --- helpers ----------------------------------------------------------------
+
+
+class UserError(Exception):
+    pass
+
+
+def parse_id(value, kind):
+    """Accept '12' or 'S12' (prefix case-insensitive) for the given kind."""
+    s = str(value).strip()
+    p = PREFIX[kind]
+    if s[:1].upper() == p:
+        s = s[1:]
+    if not s.isdigit():
+        raise UserError(f"invalid {kind} id: {value!r} (expected {p}<n>)")
+    return int(s)
+
+
+def parse_ref(value):
+    """Parse 'S12' or 'T34' → (kind, id). Bare numbers are rejected."""
+    s = str(value).strip()
+    for kind in ("session", "task"):
+        if s[:1].upper() == PREFIX[kind] and s[1:].isdigit():
+            return kind, int(s[1:])
+    raise UserError(f"expected S<n> or T<n>, got {value!r}")
+
+
+def fmt_id(kind, n):
+    return f"{PREFIX[kind]}{n}"
+
+
+def get_session(conn, sid):
+    row = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+    if not row:
+        raise UserError(f"no such session: {fmt_id('session', sid)}")
+    return row
+
+
+def get_task(conn, tid):
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+    if not row:
+        raise UserError(f"no such task: {fmt_id('task', tid)}")
+    return row
+
+
+def read_content(value):
+    if isinstance(value, list):
+        value = " ".join(value) or None
+    if value == "-" or value is None and not sys.stdin.isatty():
+        data = sys.stdin.read().strip()
+    else:
+        data = (value or "").strip()
+    if not data:
+        raise UserError("empty content")
+    return data
+
+
+def git(path, *args):
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(path), *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def detect_workspace(path):
+    """Return dict(kind, path, repo_remote, branch) for a directory."""
+    p = Path(path).expanduser().resolve()
+    if not p.is_dir():
+        raise UserError(f"not a directory: {p}")
+    top = git(p, "rev-parse", "--show-toplevel")
+    if not top:
+        return {"kind": "dir", "path": str(p), "repo_remote": None, "branch": None}
+    git_dir = git(p, "rev-parse", "--absolute-git-dir")
+    common = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    kind = "worktree" if git_dir and common and git_dir != common else "repo"
+    branch = git(p, "symbolic-ref", "--short", "-q", "HEAD") or git(
+        p, "rev-parse", "--short", "HEAD"
+    )
+    remote = git(p, "remote", "get-url", "origin")
+    return {"kind": kind, "path": str(p), "repo_remote": remote, "branch": branch}
+
+
+def touch(conn, session_id=None, task_id=None):
+    if task_id:
+        conn.execute(
+            "UPDATE tasks SET updated_at = datetime('now') WHERE id = ?", (task_id,)
+        )
+        session_id = session_id or get_task(conn, task_id)["session_id"]
+    if session_id:
+        conn.execute(
+            "UPDATE sessions SET updated_at = datetime('now') WHERE id = ?",
+            (session_id,),
+        )
+
+
+def out(args, data, text):
+    if args.json:
+        print(json.dumps(data, indent=2, default=str))
+    else:
+        print(text)
+
+
+def rowdict(row, kind=None):
+    d = dict(row)
+    if kind:
+        d["ref"] = fmt_id(kind, d["id"])
+    return d
+
+
+# --- session ----------------------------------------------------------------
+
+
+def cmd_session_new(conn, args):
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO sessions(title, share_context, summary) VALUES (?, ?, ?)",
+            (args.title, int(args.share), args.summary or ""),
+        )
+    row = get_session(conn, cur.lastrowid)
+    out(args, rowdict(row, "session"), fmt_id("session", row["id"]))
+
+
+def cmd_session_ls(conn, args):
+    sql = "SELECT s.*, (SELECT count(*) FROM tasks t WHERE t.session_id = s.id) AS ntasks FROM sessions s"
+    params = []
+    if args.status:
+        sql += " WHERE status = ?"
+        params.append(args.status)
+    elif not args.all:
+        sql += " WHERE status IN ('open', 'paused')"
+    sql += " ORDER BY updated_at DESC, id DESC"
+    rows = conn.execute(sql, params).fetchall()
+    lines = [
+        f"{fmt_id('session', r['id']):<6} {r['status']:<8} {r['updated_at'][:16]}  "
+        f"{r['title']}  ({r['ntasks']} tasks{', shared' if r['share_context'] else ''})"
+        for r in rows
+    ]
+    out(args, [rowdict(r, "session") for r in rows], "\n".join(lines) or "(none)")
+
+
+def cmd_session_show(conn, args):
+    sid = parse_id(args.id, "session")
+    s = get_session(conn, sid)
+    tasks = conn.execute(
+        "SELECT * FROM tasks WHERE session_id = ? ORDER BY id", (sid,)
+    ).fetchall()
+    data = rowdict(s, "session")
+    data["tasks"] = [rowdict(t, "task") for t in tasks]
+    lines = [
+        f"{fmt_id('session', sid)} [{s['status']}] {s['title']}",
+        f"share_context: {bool(s['share_context'])}  updated: {s['updated_at']}",
+    ]
+    if s["summary"]:
+        lines.append(f"summary: {s['summary']}")
+    for t in tasks:
+        lines.append(f"  {fmt_id('task', t['id']):<6} {t['status']:<8} {t['title']}")
+    out(args, data, "\n".join(lines))
+
+
+def cmd_session_set(conn, args):
+    sid = parse_id(args.id, "session")
+    get_session(conn, sid)
+    sets, params = [], []
+    for col in ("title", "status", "summary"):
+        v = getattr(args, col)
+        if v is not None:
+            sets.append(f"{col} = ?")
+            params.append(v)
+    if args.share is not None:
+        sets.append("share_context = ?")
+        params.append(int(args.share))
+    if not sets:
+        raise UserError("nothing to set")
+    sets.append("updated_at = datetime('now')")
+    with conn:
+        conn.execute(
+            f"UPDATE sessions SET {', '.join(sets)} WHERE id = ?", (*params, sid)
+        )
+    out(args, rowdict(get_session(conn, sid), "session"), fmt_id("session", sid))
+
+
+# --- task -------------------------------------------------------------------
+
+
+def cmd_task_add(conn, args):
+    sid = parse_id(args.session, "session")
+    get_session(conn, sid)
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO tasks(session_id, title, status, summary) VALUES (?, ?, ?, ?)",
+            (sid, args.title, args.status, args.summary or ""),
+        )
+        touch(conn, session_id=sid)
+    row = get_task(conn, cur.lastrowid)
+    out(args, rowdict(row, "task"), fmt_id("task", row["id"]))
+
+
+def cmd_task_ls(conn, args):
+    sql = "SELECT t.*, s.title AS session_title FROM tasks t JOIN sessions s ON s.id = t.session_id"
+    params, where = [], []
+    if args.session:
+        where.append("t.session_id = ?")
+        params.append(parse_id(args.session, "session"))
+    if args.status:
+        where.append("t.status = ?")
+        params.append(args.status)
+    elif not args.all:
+        where.append("t.status != 'done'")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY t.updated_at DESC, t.id DESC"
+    rows = conn.execute(sql, params).fetchall()
+    lines = [
+        f"{fmt_id('task', r['id']):<6} {r['status']:<8} {fmt_id('session', r['session_id']):<6} {r['title']}"
+        for r in rows
+    ]
+    out(args, [rowdict(r, "task") for r in rows], "\n".join(lines) or "(none)")
+
+
+def cmd_task_set(conn, args):
+    tid = parse_id(args.id, "task")
+    get_task(conn, tid)
+    sets, params = [], []
+    for col in ("title", "status", "summary"):
+        v = getattr(args, col)
+        if v is not None:
+            sets.append(f"{col} = ?")
+            params.append(v)
+    if not sets:
+        raise UserError("nothing to set")
+    sets.append("updated_at = datetime('now')")
+    with conn:
+        conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", (*params, tid))
+        touch(conn, task_id=tid)
+    out(args, rowdict(get_task(conn, tid), "task"), fmt_id("task", tid))
+
+
+# --- workspace --------------------------------------------------------------
+
+
+def cmd_ws_add(conn, args):
+    tid = parse_id(args.task, "task")
+    get_task(conn, tid)
+    ws = detect_workspace(args.path or os.getcwd())
+    with conn:
+        conn.execute(
+            """INSERT INTO workspaces(task_id, kind, path, repo_remote, branch, note)
+               VALUES (:task_id, :kind, :path, :repo_remote, :branch, :note)
+               ON CONFLICT(task_id, path) DO UPDATE SET
+                 kind = excluded.kind, repo_remote = excluded.repo_remote,
+                 branch = excluded.branch,
+                 note = CASE WHEN excluded.note != '' THEN excluded.note ELSE note END""",
+            {**ws, "task_id": tid, "note": args.note or ""},
+        )
+        touch(conn, task_id=tid)
+    row = conn.execute(
+        "SELECT * FROM workspaces WHERE task_id = ? AND path = ?", (tid, ws["path"])
+    ).fetchone()
+    out(
+        args,
+        rowdict(row, "workspace"),
+        f"{fmt_id('workspace', row['id'])} {row['kind']} {row['path']}"
+        + (f" ({row['branch']})" if row["branch"] else ""),
+    )
+
+
+def cmd_ws_ls(conn, args):
+    tid = parse_id(args.task, "task")
+    get_task(conn, tid)
+    rows = conn.execute(
+        "SELECT * FROM workspaces WHERE task_id = ? ORDER BY id", (tid,)
+    ).fetchall()
+    out(
+        args,
+        [rowdict(r, "workspace") for r in rows],
+        "\n".join(fmt_workspace(r) for r in rows) or "(none)",
+    )
+
+
+def cmd_ws_rm(conn, args):
+    wid = parse_id(args.id, "workspace")
+    with conn:
+        cur = conn.execute("DELETE FROM workspaces WHERE id = ?", (wid,))
+    if not cur.rowcount:
+        raise UserError(f"no such workspace: {fmt_id('workspace', wid)}")
+    out(args, {"deleted": fmt_id("workspace", wid)}, f"deleted {fmt_id('workspace', wid)}")
+
+
+def workspace_status(row):
+    p = Path(row["path"])
+    if not p.is_dir():
+        return "MISSING"
+    if row["kind"] == "dir" or not row["branch"]:
+        return "ok"
+    cur = git(p, "symbolic-ref", "--short", "-q", "HEAD") or git(
+        p, "rev-parse", "--short", "HEAD"
+    )
+    return "ok" if cur == row["branch"] else f"now on {cur}"
+
+
+def fmt_workspace(r, live=False):
+    s = f"{fmt_id('workspace', r['id']):<6} {r['kind']:<8} {r['path']}"
+    if r["branch"]:
+        s += f" [{r['branch']}]"
+    if r["repo_remote"]:
+        s += f" <{r['repo_remote']}>"
+    if r["note"]:
+        s += f" — {r['note']}"
+    if live:
+        s += f"  ({workspace_status(r)})"
+    return s
+
+
+# --- log --------------------------------------------------------------------
+
+
+def cmd_log(conn, args):
+    kind, n = parse_ref(args.ref)
+    if kind == "task":
+        t = get_task(conn, n)
+        sid, tid = t["session_id"], n
+    else:
+        get_session(conn, n)
+        sid, tid = n, None
+    content = read_content(args.content)
+    with conn:
+        cur = conn.execute(
+            """INSERT INTO logs(session_id, task_id, kind, topic, content, claude_session, host)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                sid,
+                tid,
+                args.kind,
+                args.topic or "",
+                content,
+                args.claude_session or os.environ.get("CLAUDE_SESSION_ID"),
+                socket.gethostname(),
+            ),
+        )
+        touch(conn, session_id=sid, task_id=tid)
+    row = conn.execute("SELECT * FROM logs WHERE id = ?", (cur.lastrowid,)).fetchone()
+    out(args, rowdict(row, "log"), fmt_id("log", row["id"]))
+
+
+def cmd_log_rm(conn, args):
+    lid = parse_id(args.id, "log")
+    with conn:
+        cur = conn.execute("DELETE FROM logs WHERE id = ?", (lid,))
+    if not cur.rowcount:
+        raise UserError(f"no such log: {fmt_id('log', lid)}")
+    out(args, {"deleted": fmt_id("log", lid)}, f"deleted {fmt_id('log', lid)}")
+
+
+def cmd_resolve(conn, args):
+    ids = [parse_id(i, "log") for i in args.ids]
+    with conn:
+        for lid in ids:
+            cur = conn.execute(
+                "UPDATE logs SET resolved_at = datetime('now') WHERE id = ?", (lid,)
+            )
+            if not cur.rowcount:
+                raise UserError(f"no such log: {fmt_id('log', lid)}")
+    refs = [fmt_id("log", i) for i in ids]
+    out(args, {"resolved": refs}, "resolved " + " ".join(refs))
+
+
+def fmt_log(r):
+    scope = fmt_id("task", r["task_id"]) if r["task_id"] else fmt_id("session", r["session_id"])
+    topic = f" #{r['topic']}" if r["topic"] else ""
+    done = " (resolved)" if r["resolved_at"] else ""
+    return f"- {fmt_id('log', r['id'])} {r['created_at'][:16]} {scope} [{r['kind']}]{topic} {r['content']}{done}"
+
+
+# --- search / here ----------------------------------------------------------
+
+
+def fts_query(q):
+    """Quote each whitespace token unless the user wrote FTS syntax."""
+    if any(c in q for c in '"*():') or any(
+        w in q.split() for w in ("AND", "OR", "NOT", "NEAR")
+    ):
+        return q
+    return " ".join('"' + t.replace('"', '""') + '"' for t in q.split())
+
+
+def cmd_search(conn, args):
+    sql = """SELECT entity, ref_id, session_id,
+                    snippet(search_fts, -1, '[', ']', '…', 12) AS snip,
+                    bm25(search_fts, 0, 0, 0, 5.0, 2.0, 1.0) AS score
+             FROM search_fts WHERE search_fts MATCH ?"""
+    params = [fts_query(args.query)]
+    if args.session:
+        sql += " AND session_id = ?"
+        params.append(parse_id(args.session, "session"))
+    sql += " ORDER BY score LIMIT ?"
+    params.append(args.limit)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError as e:
+        raise UserError(f"bad search query: {e}")
+    data = [
+        {
+            "ref": fmt_id(r["entity"], int(r["ref_id"])),
+            "session": fmt_id("session", int(r["session_id"])),
+            "snippet": r["snip"],
+        }
+        for r in rows
+    ]
+    lines = [f"{d['ref']:<7} ({d['session']}) {d['snippet']}" for d in data]
+    out(args, data, "\n".join(lines) or "(no matches)")
+
+
+def cmd_here(conn, args):
+    cwd = Path(args.path or os.getcwd()).expanduser().resolve()
+    info = detect_workspace(cwd)
+    rows = conn.execute(
+        """SELECT w.*, t.title AS task_title, t.status AS task_status,
+                  s.id AS session_id, s.title AS session_title, s.status AS session_status
+           FROM workspaces w JOIN tasks t ON t.id = w.task_id
+           JOIN sessions s ON s.id = t.session_id
+           ORDER BY s.updated_at DESC"""
+    ).fetchall()
+    hits = []
+    for r in rows:
+        wp = Path(r["path"])
+        same_path = cwd == wp or wp in cwd.parents
+        same_repo = (
+            info["repo_remote"]
+            and r["repo_remote"] == info["repo_remote"]
+            and r["branch"] == info["branch"]
+        )
+        if same_path or same_repo:
+            hits.append(r)
+    data = [
+        {
+            "session": fmt_id("session", r["session_id"]),
+            "session_title": r["session_title"],
+            "session_status": r["session_status"],
+            "task": fmt_id("task", r["task_id"]),
+            "task_title": r["task_title"],
+            "task_status": r["task_status"],
+            "workspace": fmt_id("workspace", r["id"]),
+            "path": r["path"],
+        }
+        for r in hits
+    ]
+    lines = [
+        f"{d['session']} [{d['session_status']}] {d['session_title']} → "
+        f"{d['task']} [{d['task_status']}] {d['task_title']}  ({d['path']})"
+        for d in data
+    ]
+    out(args, data, "\n".join(lines) or f"(nothing registered for {cwd})")
+
+
+# --- resume -----------------------------------------------------------------
+
+
+def cmd_resume(conn, args):
+    kind, n = parse_ref(args.ref)
+    focus_task = None
+    if kind == "task":
+        focus_task = get_task(conn, n)
+        sid = focus_task["session_id"]
+    else:
+        sid = n
+    s = get_session(conn, sid)
+    tasks = conn.execute(
+        "SELECT * FROM tasks WHERE session_id = ? ORDER BY id", (sid,)
+    ).fetchall()
+    ws_by_task = {}
+    for w in conn.execute(
+        """SELECT w.* FROM workspaces w JOIN tasks t ON t.id = w.task_id
+           WHERE t.session_id = ? ORDER BY w.id""",
+        (sid,),
+    ):
+        ws_by_task.setdefault(w["task_id"], []).append(w)
+
+    # Which logs are in scope: whole session, or focus task + session-level
+    # (+ sibling tasks when share_context).
+    if focus_task and not s["share_context"]:
+        scope_sql = "session_id = ? AND (task_id IS NULL OR task_id = ?)"
+        scope_params = (sid, focus_task["id"])
+    else:
+        scope_sql = "session_id = ?"
+        scope_params = (sid,)
+
+    open_items = conn.execute(
+        f"""SELECT * FROM logs WHERE {scope_sql} AND kind IN ('next', 'blocker')
+            AND resolved_at IS NULL
+            AND (task_id IS NULL OR task_id IN
+                 (SELECT id FROM tasks WHERE status != 'done'))
+            ORDER BY created_at, id""",
+        scope_params,
+    ).fetchall()
+    recent = conn.execute(
+        f"SELECT * FROM logs WHERE {scope_sql} ORDER BY created_at DESC, id DESC LIMIT ?",
+        (*scope_params, args.logs),
+    ).fetchall()[::-1]
+
+    data = {
+        "session": rowdict(s, "session"),
+        "focus_task": fmt_id("task", focus_task["id"]) if focus_task else None,
+        "tasks": [
+            {
+                **rowdict(t, "task"),
+                "workspaces": [
+                    {**rowdict(w, "workspace"), "live": workspace_status(w)}
+                    for w in ws_by_task.get(t["id"], [])
+                ],
+            }
+            for t in tasks
+        ],
+        "open_items": [rowdict(r, "log") for r in open_items],
+        "recent_logs": [rowdict(r, "log") for r in recent],
+    }
+
+    L = [f"# {fmt_id('session', sid)}: {s['title']}", ""]
+    L.append(
+        f"status: {s['status']} · share_context: {bool(s['share_context'])} · "
+        f"updated: {s['updated_at']}"
+    )
+    if focus_task:
+        L.append(f"focus: {fmt_id('task', focus_task['id'])} {focus_task['title']}")
+    if s["summary"]:
+        L += ["", s["summary"]]
+    L += ["", "## Tasks", ""]
+    for t in tasks:
+        mark = " ←" if focus_task and t["id"] == focus_task["id"] else ""
+        L.append(f"### {fmt_id('task', t['id'])} [{t['status']}] {t['title']}{mark}")
+        if t["summary"]:
+            L.append(t["summary"])
+        for w in ws_by_task.get(t["id"], []):
+            L.append("- " + fmt_workspace(w, live=True))
+        L.append("")
+    if open_items:
+        L += ["## Open next steps / blockers", ""]
+        L += [fmt_log(r) for r in open_items]
+        L.append("")
+    L += [f"## Recent log (last {len(recent)})", ""]
+    L += [fmt_log(r) for r in recent] or ["(empty)"]
+    out(args, data, "\n".join(L).rstrip())
+
+
+# --- cli --------------------------------------------------------------------
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="worklog",
+        description="Durable session/task/workspace/log memory. "
+        "IDs: S<n> session, T<n> task, W<n> workspace, L<n> log.",
+    )
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--db", help="database path (default: $WORKLOG_DB or XDG data dir)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # session
+    ps = sub.add_parser("session", help="manage sessions").add_subparsers(
+        dest="sub", required=True
+    )
+    x = ps.add_parser("new", help="create session")
+    x.add_argument("title")
+    x.add_argument("--share", action="store_true", help="tasks share log context")
+    x.add_argument("--summary")
+    x.set_defaults(fn=cmd_session_new)
+    x = ps.add_parser("ls", help="list sessions (open/paused by default)")
+    x.add_argument("--status", choices=SESSION_STATUS)
+    x.add_argument("--all", action="store_true")
+    x.set_defaults(fn=cmd_session_ls)
+    x = ps.add_parser("show", help="show session and its tasks")
+    x.add_argument("id")
+    x.set_defaults(fn=cmd_session_show)
+    x = ps.add_parser("set", help="update session fields")
+    x.add_argument("id")
+    x.add_argument("--title")
+    x.add_argument("--status", choices=SESSION_STATUS)
+    x.add_argument("--summary")
+    x.add_argument("--share", action=argparse.BooleanOptionalAction, default=None)
+    x.set_defaults(fn=cmd_session_set)
+
+    # task
+    pt = sub.add_parser("task", help="manage tasks").add_subparsers(
+        dest="sub", required=True
+    )
+    x = pt.add_parser("add", help="add task to session")
+    x.add_argument("session")
+    x.add_argument("title")
+    x.add_argument("--status", choices=TASK_STATUS, default="todo")
+    x.add_argument("--summary")
+    x.set_defaults(fn=cmd_task_add)
+    x = pt.add_parser("ls", help="list tasks (not done by default)")
+    x.add_argument("session", nargs="?")
+    x.add_argument("--status", choices=TASK_STATUS)
+    x.add_argument("--all", action="store_true")
+    x.set_defaults(fn=cmd_task_ls)
+    x = pt.add_parser("set", help="update task fields")
+    x.add_argument("id")
+    x.add_argument("--title")
+    x.add_argument("--status", choices=TASK_STATUS)
+    x.add_argument("--summary")
+    x.set_defaults(fn=cmd_task_set)
+
+    # workspace
+    pw = sub.add_parser("ws", help="manage task workspaces").add_subparsers(
+        dest="sub", required=True
+    )
+    x = pw.add_parser("add", help="register directory (default cwd) on task")
+    x.add_argument("task")
+    x.add_argument("path", nargs="?")
+    x.add_argument("--note")
+    x.set_defaults(fn=cmd_ws_add)
+    x = pw.add_parser("ls", help="list task workspaces")
+    x.add_argument("task")
+    x.set_defaults(fn=cmd_ws_ls)
+    x = pw.add_parser("rm", help="remove workspace")
+    x.add_argument("id")
+    x.set_defaults(fn=cmd_ws_rm)
+
+    # log
+    x = sub.add_parser("log", help="append log line to session (S<n>) or task (T<n>)")
+    x.add_argument("ref")
+    x.add_argument("content", nargs="*", help="text, or '-' / omitted to read stdin")
+    x.add_argument("--kind", "-k", choices=LOG_KINDS, default="note")
+    x.add_argument("--topic", "-t")
+    x.add_argument("--claude-session", help="Claude session id (default $CLAUDE_SESSION_ID)")
+    x.set_defaults(fn=cmd_log)
+    x = sub.add_parser("log-rm", help="delete log line")
+    x.add_argument("id")
+    x.set_defaults(fn=cmd_log_rm)
+
+    x = sub.add_parser("resolve", help="close next/blocker log lines")
+    x.add_argument("ids", nargs="+")
+    x.set_defaults(fn=cmd_resolve)
+
+    x = sub.add_parser("search", help="full-text search (FTS5)")
+    x.add_argument("query")
+    x.add_argument("--session")
+    x.add_argument("--limit", type=int, default=20)
+    x.set_defaults(fn=cmd_search)
+
+    x = sub.add_parser("here", help="sessions/tasks registered for cwd")
+    x.add_argument("path", nargs="?")
+    x.set_defaults(fn=cmd_here)
+
+    x = sub.add_parser("resume", help="context bundle for session or task")
+    x.add_argument("ref", help="S<n> or T<n>")
+    x.add_argument("--logs", type=int, default=30, help="recent log lines")
+    x.set_defaults(fn=cmd_resume)
+
+    x = sub.add_parser("path", help="print database path")
+    x.set_defaults(fn=lambda conn, args: print(args.db or db_path()))
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    # argparse fills `log`'s optional content positional before reading later
+    # options, so trailing words after `-k/-t` land in extras: reattach them.
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        if args.cmd != "log" or any(e.startswith("-") and e != "-" for e in extra):
+            parser.error(f"unrecognized arguments: {' '.join(extra)}")
+        args.content = [*args.content, *extra]
+    try:
+        conn = connect(args.db)
+        args.fn(conn, args)
+    except UserError as e:
+        print(f"worklog: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+## Skills
+
+Skills call the CLI relative to their own folder, which Claude Code substitutes
+for `${CLAUDE_SKILL_DIR}`; that works wherever the plugin cache puts the plugin.
+
+### Reference skill
+
+Model-invocable: lets Claude log or look things up when asked mid-conversation
+("note that in the worklog").
+
+```md tangle:~/.claude/plugins/worklog/skills/worklog/SKILL.md
+---
+name: worklog
+description: >-
+  Durable work memory across Claude sessions (SQLite CLI). Use when the user asks
+  to log/note/record something to the worklog, look up earlier work ("what did we
+  decide about X", "find where I left off"), list sessions/tasks, or register a
+  folder/repo on a task. For starting, resuming or checkpointing a session the
+  user runs /worklog:start, /worklog:resume, /worklog:checkpoint.
+---
+
+# worklog
+
+CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
+Add `--json` before the subcommand for machine-readable output.
+
+## Model
+
+* Session `S<n>` — one piece of work; holds tasks. `share_context` → tasks see
+  each other's logs on resume.
+* Task `T<n>` — status `todo|active|blocked|done`; has workspaces.
+* Workspace `W<n>` — folder/repo/worktree a task touches (git remote + branch
+  detected automatically).
+* Log `L<n>` — one line on a session or task. Kinds: `note`, `decision`,
+  `blocker`, `next`, `done`, `ref`. Open `next`/`blocker` items show first on
+  resume until `resolve`d or their task is `done`.
+
+## Commands
+
+~~~text
+wl session new TITLE [--share] [--summary S]
+wl session ls [--status S | --all]       wl session show S<n>
+wl session set S<n> [--title|--status|--summary|--share/--no-share]
+wl task add S<n> TITLE [--status S] [--summary S]
+wl task ls [S<n>] [--status S | --all]
+wl task set T<n> [--title|--status|--summary]
+wl ws add T<n> [PATH=cwd] [--note N]     wl ws ls T<n>     wl ws rm W<n>
+wl log S<n>|T<n> [-k KIND] [-t TOPIC] CONTENT...   (or content on stdin)
+wl resolve L<n>...                       wl log-rm L<n>
+wl search QUERY [--session S<n>] [--limit N]   # FTS5; words ANDed; prefix*
+wl here [PATH]                           # sessions/tasks registered for cwd
+wl resume S<n>|T<n> [--logs N]           # markdown context bundle
+~~~
+
+## Writing good log lines
+
+* One fact per line, self-contained: a future session reads it with no context.
+  Name files, commands, PR/issue numbers, branch names.
+* Pick the kind: `decision` (what + why), `next` (concrete action), `blocker`
+  (what is waiting on whom), `done` (outcome), `ref` (link/path), else `note`.
+* Use `-t` for a short topic (`auth`, `ci`, `db-schema`) to group lines.
+* Log on the task when it is task-specific, on the session when it spans tasks.
+* Never log secrets, tokens or credentials.
+* When an open `next`/`blocker` is handled, `wl resolve` it.
+
+If no session/task is known in this conversation, run `wl here` and
+`wl session ls`, and ask the user which one to use instead of guessing.
+```
+
+### Start
+
+```md tangle:~/.claude/plugins/worklog/skills/start/SKILL.md
+---
+name: start
+description: >-
+  Start a new worklog session for the current work: create session + first task,
+  register the current folder as a workspace. MANUAL TRIGGER ONLY.
+disable-model-invocation: true
+argument-hint: "[title]"
+---
+
+# Start a worklog session
+
+CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
+
+1. Run `wl here`. If this folder already belongs to an open session, show it and
+   ask whether to resume that (→ `/worklog:resume S<n>`) or start a new one.
+2. Title: use `$ARGUMENTS`; if empty, propose one from the conversation and
+   confirm with the user.
+3. `wl session new "<title>" --summary "<one-line goal>"` → `S<n>`.
+   Ask about `--share` only if the user describes several related tasks.
+4. `wl task add S<n> "<first task>" --status active` → `T<n>`. If the user
+   already listed several tasks, add each.
+5. `wl ws add T<n>` for the current folder (plus any other folders/repos the user
+   named).
+6. If the conversation already holds decisions or next steps, log them
+   (`wl log T<n> -k decision|next ...`).
+7. Report the IDs in one short block, e.g. `S4 Auth migration · T9 Backend (active)
+   · W12 ~/dev/api [feat/oidc]`, and mention `/worklog:checkpoint` to save
+   progress and `/worklog:resume S<n>` to continue later.
+```
+
+### Resume
+
+Claude's working folder is fixed at launch. Workspaces outside it need
+`/add-dir <path>` before Claude can edit files there, so the skill points that
+out instead of `cd`-ing around.
+
+```md tangle:~/.claude/plugins/worklog/skills/resume/SKILL.md
+---
+name: resume
+description: >-
+  Resume earlier work from the worklog: load a session/task's context (tasks,
+  workspaces, open next steps, recent log) into this conversation. MANUAL TRIGGER
+  ONLY.
+disable-model-invocation: true
+argument-hint: "[S<n> | T<n> | search text]"
+---
+
+# Resume from worklog
+
+CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
+
+1. Pick the target from `$ARGUMENTS`:
+   * `S<n>` / `T<n>` → use it.
+   * Other text → `wl search "<text>"`; pick the obvious session, or ask.
+   * Empty → `wl here` then `wl session ls`. One clear match in this folder →
+     use it; otherwise list the candidates and ask.
+2. Run `wl resume <ref>` and read the whole output — it is the memory.
+3. Check workspaces in the output:
+   * `MISSING` → tell the user; the folder may live on another machine (match by
+     remote) or was removed.
+   * `now on <branch>` → note the mismatch; ask before switching branches.
+   * Path outside this session's working directory → suggest `/add-dir <path>`.
+4. Reply briefly:
+   * Goal (session title/summary) and task statuses.
+   * Open next steps / blockers, in order.
+   * Last decisions that matter for continuing.
+   * Proposed next action, and which task it belongs to.
+   Ask which task to continue if more than one is active.
+5. From here on, use this session/task for `/worklog:checkpoint` and for any
+   logging the user asks for.
+```
+
+### Checkpoint
+
+```md tangle:~/.claude/plugins/worklog/skills/checkpoint/SKILL.md
+---
+name: checkpoint
+description: >-
+  Save progress from this conversation into the worklog: decisions, outcomes,
+  next steps, blockers, task status and touched workspaces. MANUAL TRIGGER ONLY.
+disable-model-invocation: true
+argument-hint: "[S<n> | T<n>]"
+---
+
+# Checkpoint to worklog
+
+CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
+
+1. Target: `$ARGUMENTS`, else the session/task from an earlier `/worklog:start` or
+   `/worklog:resume` in this conversation, else `wl here`. Still unclear → ask.
+   Do not create sessions here; point to `/worklog:start`.
+2. Run `wl resume <ref> --logs 50` so you do not duplicate what is stored and know
+   the open items.
+3. From the conversation since the last checkpoint, distil log lines (one fact
+   each, self-contained, with file/branch/PR names):
+   * `decision` — what was chosen and why.
+   * `done` — finished outcomes.
+   * `next` — concrete next actions still open.
+   * `blocker` — what waits on whom/what.
+   * `ref` — links, paths, commands worth finding again.
+   Skip chatter, dead ends that taught nothing, and secrets.
+4. Write them with `wl log T<n> -k <kind> -t <topic> "<content>"` (session-level
+   facts on `S<n>`). Several tasks touched → log on each.
+5. `wl resolve` open `next`/`blocker` items that are now handled.
+6. Update state: `wl task set T<n> --status ... --summary "<current state>"` and
+   add new tasks (`wl task add`) the work spawned.
+7. `wl ws add T<n> <path>` for folders/repos/worktrees worked in that are not yet
+   registered.
+8. Show a compact list of what was written (IDs + one line each).
+```
+
+## Tests
+
+`python3 -m unittest ~/dev/dotfiles/dist/claude/plugins/worklog/tests/test_worklog.py`
+
+Each test uses a throwaway database. The workspace test builds a real git repo and
+worktree in a temp folder.
+
+```python tangle:~/.claude/plugins/worklog/tests/test_worklog.py
+"""Tests for bin/worklog. Run: python3 -m unittest <path>/tests/test_worklog.py"""
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent.parent / "bin" / "worklog"
+_loader = importlib.machinery.SourceFileLoader("worklog", str(BIN))
+_spec = importlib.util.spec_from_loader("worklog", _loader)
+wl = importlib.util.module_from_spec(_spec)
+_loader.exec_module(wl)
+
+
+class WorklogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.db = str(self.dir / "wl.db")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv, ok=True):
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            rc = wl.main(["--db", self.db, *argv])
+        if ok:
+            self.assertEqual(rc, 0, err.getvalue())
+        return buf.getvalue().strip()
+
+    def js(self, *argv):
+        return json.loads(self.run_cli("--json", *argv))
+
+    def seed(self):
+        self.run_cli("session", "new", "Auth migration", "--summary", "Move to OIDC")
+        self.run_cli("task", "add", "S1", "Backend", "--status", "active")
+        self.run_cli("task", "add", "S1", "Frontend")
+
+    def test_ids_and_listing(self):
+        self.seed()
+        self.assertEqual(self.run_cli("task", "add", "s1", "Docs"), "T3")
+        sessions = self.js("session", "ls")
+        self.assertEqual([s["ref"] for s in sessions], ["S1"])
+        self.run_cli("session", "set", "S1", "--status", "done")
+        self.assertEqual(self.js("session", "ls"), [])
+        self.assertEqual(len(self.js("session", "ls", "--all")), 1)
+
+    def test_errors(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(wl.main(["--db", self.db, "task", "add", "S9", "x"]), 1)
+            with self.assertRaises(SystemExit):
+                wl.main(["--db", self.db, "task", "ls", "--bogus"])
+
+    def test_log_trailing_words_after_options(self):
+        self.seed()
+        self.run_cli("log", "T1", "-k", "decision", "-t", "jwt", "Use", "RS256")
+        log = self.js("resume", "T1")["recent_logs"][0]
+        self.assertEqual(
+            (log["kind"], log["topic"], log["content"]), ("decision", "jwt", "Use RS256")
+        )
+
+    def test_search_tracks_updates_and_deletes(self):
+        self.seed()
+        self.run_cli("log", "T1", "JWKS caching")
+        self.assertEqual(self.js("search", "jwks")[0]["ref"], "L1")
+        self.assertEqual(self.js("search", "oidc")[0]["ref"], "S1")
+        self.run_cli("task", "set", "T2", "--title", "Login page")
+        self.assertEqual(self.js("search", "login")[0]["ref"], "T2")
+        self.assertEqual(self.js("search", "frontend"), [])
+        self.run_cli("log-rm", "L1")
+        self.assertEqual(self.js("search", "jwks"), [])
+        self.assertEqual(self.js("search", "cach*")[0:1], [])
+
+    def test_share_context_scopes_resume(self):
+        self.seed()
+        self.run_cli("log", "T1", "backend note")
+        self.run_cli("log", "T2", "-k", "blocker", "frontend blocked")
+        self.run_cli("log", "S1", "session note")
+        own = {l["content"] for l in self.js("resume", "T1")["recent_logs"]}
+        self.assertEqual(own, {"backend note", "session note"})
+        self.run_cli("session", "set", "S1", "--share")
+        shared = self.js("resume", "T1")
+        self.assertIn("frontend blocked", {l["content"] for l in shared["recent_logs"]})
+        self.assertEqual([l["ref"] for l in shared["open_items"]], ["L2"])
+
+    def test_open_items_close_on_resolve_or_task_done(self):
+        self.seed()
+        self.run_cli("log", "T1", "-k", "next", "a")
+        self.run_cli("log", "T2", "-k", "next", "b")
+        self.run_cli("resolve", "L1")
+        self.run_cli("task", "set", "T2", "--status", "done")
+        self.assertEqual(self.js("resume", "S1")["open_items"], [])
+
+    def test_migration_idempotent(self):
+        self.seed()
+        conn = wl.connect(self.db)
+        wl.migrate(conn)
+        self.assertEqual(
+            conn.execute("PRAGMA user_version").fetchone()[0], len(wl.MIGRATIONS)
+        )
+
+    def test_workspace_git_detection(self):
+        repo = self.dir / "repo"
+        repo.mkdir()
+        g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+        subprocess.run([*g, "init", "-q", "-b", "main"], check=True)
+        subprocess.run([*g, "remote", "add", "origin", "git@example:r.git"], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+        wt = self.dir / "wt"
+        subprocess.run([*g, "worktree", "add", "-q", "-b", "feat", str(wt)], check=True)
+        plain = self.dir / "plain"
+        plain.mkdir()
+
+        self.seed()
+        r = self.js("ws", "add", "T1", str(repo))
+        self.assertEqual((r["kind"], r["branch"]), ("repo", "main"))
+        self.assertEqual(r["repo_remote"], "git@example:r.git")
+        w = self.js("ws", "add", "T1", str(wt), "--note", "feature tree")
+        self.assertEqual((w["kind"], w["branch"]), ("worktree", "feat"))
+        self.assertEqual(self.js("ws", "add", "T2", str(plain))["kind"], "dir")
+        # re-adding upserts instead of duplicating
+        self.js("ws", "add", "T1", str(repo))
+        self.assertEqual(len(self.js("ws", "ls", "T1")), 2)
+
+        here = self.js("here", str(wt / "."))
+        self.assertEqual([h["task"] for h in here], ["T1"])
+
+        subprocess.run([*g, "checkout", "-q", "-b", "other"], check=True)
+        plain.rmdir()
+        live = {
+            w["path"]: w["live"]
+            for t in self.js("resume", "S1")["tasks"]
+            for w in t["workspaces"]
+        }
+        self.assertEqual(live[str(repo.resolve())], "now on other")
+        self.assertEqual(live[str(wt.resolve())], "ok")
+        self.assertEqual(live[str(plain.resolve())], "MISSING")
+
+
+if __name__ == "__main__":
+    unittest.main()
+```

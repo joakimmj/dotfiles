@@ -1,7 +1,7 @@
 ---
 created: 2026-11-13
 tool: claude
-tags: [ai, plugin]
+tags: [ai, plugin, no-fluff]
 ---
 <!-- SYNAPSES -->
 - **up:** [claude_config](claude_config.md)
@@ -36,10 +36,9 @@ Modes:
 
 ## Install
 
-In Claude Code:
+From the `joakimmj` marketplace (see [claude_config](claude_config.md)):
 
-* `/plugin marketplace add ~/.claude/plugins/no-fluff`
-* `/plugin install no-fluff@no-fluff-local`
+* `/plugin install no-fluff@joakimmj`
 
 Changes require a Claude Code restart (the hook only fires at launch).
 
@@ -49,8 +48,8 @@ After editing the plugin, bump the `version` in the [plugin manifest](#plugin-ma
 — Claude Code only treats it as an update when the version changes. Then, in Claude
 Code:
 
-* `/plugin marketplace update no-fluff-local`
-* `/plugin update no-fluff@no-fluff-local`
+* `/plugin marketplace update joakimmj`
+* `/plugin update no-fluff@joakimmj`
 
 As with install, changes require a Claude Code restart (the hook only fires at
 launch).
@@ -82,28 +81,12 @@ update (see [Update](#update)).
 ```json tangle:~/.claude/plugins/no-fluff/.claude-plugin/plugin.json
 {
   "name": "no-fluff",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Token-efficient speaking style: strips conversational fluff while preserving technical accuracy. Default mode is high-compression; terse mode is telegraphic.",
   "author": {
     "name": "zero_ir",
     "email": "joakim@myrvoll.dev"
   }
-}
-```
-
-Local marketplace that exposes the plugin (`no-fluff-local`):
-
-```json tangle:~/.claude/plugins/no-fluff/.claude-plugin/marketplace.json
-{
-  "name": "no-fluff-local",
-  "owner": { "name": "zero_ir" },
-  "plugins": [
-    {
-      "name": "no-fluff",
-      "source": "./",
-      "description": "Token-efficient speaking style (no-fluff)."
-    }
-  ]
 }
 ```
 

@@ -1,0 +1,24 @@
+{
+  "name": "joakimmj",
+  "owner": { "name": "zero_ir" },
+  "metadata": {
+    "description": "Personal Claude Code plugins, tangled from configurations/claude_*.md."
+  },
+  "plugins": [
+    {
+      "name": "no-fluff",
+      "source": "./dist/claude/plugins/no-fluff",
+      "description": "Token-efficient speaking style (no-fluff)."
+    },
+    {
+      "name": "worklog",
+      "source": "./dist/claude/plugins/worklog",
+      "description": "Durable session/task/workspace/log memory (SQLite + FTS5) to resume work across sessions."
+    },
+    {
+      "name": "scribe",
+      "source": "./dist/claude/plugins/scribe",
+      "description": "Note-taking skills: handover (session snapshot), study-notes (Zettelkasten)."
+    }
+  ]
+}

@@ -1,10 +1,10 @@
 ---
 created: 2026-11-13
 tool: claude
-tags: [ai, skill]
+tags: [ai, skill, scribe]
 ---
 <!-- SYNAPSES -->
-- **up:** [claude_config](claude_config.md)
+- **up:** [claude_scribe](claude_scribe.md)
 ***
 <!-- /SYNAPSES -->
 
@@ -12,7 +12,7 @@ tags: [ai, skill]
 
 Snapshot a session's context into a handover file a fresh session can read.
 
-```md tangle:~/.claude/skills/handover/SKILL.md
+```md tangle:~/.claude/plugins/scribe/skills/handover/SKILL.md
 ---
 name: handover
 description: >-

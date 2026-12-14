@@ -1,10 +1,10 @@
 ---
 created: 2026-11-13
 tool: claude
-tags: [ai, skill]
+tags: [ai, skill, scribe]
 ---
 <!-- SYNAPSES -->
-- **up:** [claude_config](claude_config.md)
+- **up:** [claude_scribe](claude_scribe.md)
 ***
 <!-- /SYNAPSES -->
 
@@ -12,7 +12,7 @@ tags: [ai, skill]
 
 Turn a conversation into Zettelkasten-style learning notes.
 
-```md tangle:~/.claude/skills/study-notes/SKILL.md
+```md tangle:~/.claude/plugins/scribe/skills/study-notes/SKILL.md
 ---
 name: study-notes
 description: >-
