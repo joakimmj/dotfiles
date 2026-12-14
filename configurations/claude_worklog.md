@@ -34,18 +34,37 @@ hooks — so a fresh session can pick up exactly where an earlier one stopped.
 ```text
 session  S<n>  title, status (open|paused|done|archived), share_context, summary
  └─ task T<n>  title, status (todo|active|blocked|done), summary
-     └─ workspace W<n>  kind (dir|repo|worktree), path, git remote, branch, note
+     └─ workspace W<n>  kind (dir|repo|worktree), path, git remote, branch,
+                        main_path (worktree's main checkout), host, note
 log      L<n>  belongs to a session, optionally a task
                kind (note|decision|blocker|next|done|ref), topic, content,
-               claude_session, host, resolved_at
+               claude_session, host, cwd, resolved_at, resolved_by (L<n>)
 ```
 
-* **share_context** — when resuming one task, also show sibling tasks' logs.
+* **share_context** — only affects `resume T<n>`: also show sibling tasks' logs.
   Off by default: unrelated tasks in one session do not pollute each other.
-* **next / blocker** logs are *open items*: shown first on resume until resolved
-  (`worklog resolve L<n>`) or their task is marked `done`.
-* **workspaces** store git remote + branch, not just the path. On resume each is
-  checked live: path missing → `MISSING`, branch switched → `now on <branch>`.
+  `resume S<n>` always shows the whole session.
+* **next / blocker** logs are *open items*: shown first on resume (and not again
+  under recent) until resolved or their task is marked `done`. Close them with
+  the line that finished them — `worklog log T3 -k done -r L7 "…"` sets
+  `resolved_by` — or bare `worklog resolve L7 [--by L<n>]`.
+* **workspaces** store git remote + branch + host, not just the path. On resume
+  each is checked live:
+
+  | kind | detected by | live status |
+  |---|---|---|
+  | `repo` | git dir == common dir | `ok`, `now on <branch>` |
+  | `worktree` | git dir != common dir; `main_path` = main checkout | same; removed → `MISSING — recreate: git -C <main> worktree add …` |
+  | `dir` | not in git | `ok` |
+
+  A missing path registered on another host shows `on host <h>`, not `MISSING`.
+* **Claude sessions** — each log stores `$CLAUDE_CODE_SESSION_ID`, host and cwd.
+  Claude Code keeps transcripts per folder (`~/.claude/projects/<encoded
+  cwd>/<id>.jsonl`), so `claude --resume <id>` only finds a session from the
+  folder it ran in. `worklog claude S<n>` lists the sessions that logged there,
+  takes the folder from the transcript when it is on this machine, and prints
+  `cd <cwd> && claude --resume <id>`.
+* **times** are stored in UTC (`datetime('now')`) and shown in local time.
 * **database** — global, not per-repo, since one session spans repos:
   `$WORKLOG_DB`, else `${XDG_DATA_HOME:-~/.local/share}/worklog/worklog.db`.
   Outside the plugin dir, so it survives reinstalls. `worklog path` prints it.
@@ -78,6 +97,8 @@ worklog session ls
 worklog log T3 -k next -t api "Wire refresh endpoint"
 worklog search "refresh*"
 worklog resume T3
+worklog log T3 -k done -r L12 "Refresh endpoint wired (PR #41)"
+eval "$(worklog claude S1 --last)"   # reopen the last Claude session of S1
 ```
 
 ## Plugin manifest
@@ -85,7 +106,7 @@ worklog resume T3
 ```json tangle:~/.claude/plugins/worklog/.claude-plugin/plugin.json
 {
   "name": "worklog",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Durable session/task/workspace/log memory (SQLite + FTS5) to resume work across Claude sessions and folders.",
   "author": {
     "name": "zero_ir",
@@ -102,7 +123,11 @@ have it). `--json` on any command gives machine-readable output.
 `log` accepts the content as trailing words, a quoted string, or stdin (`-` or no
 content). argparse fills the optional content positional *before* it reads later
 options, so words after `-k/-t` end up as "unknown" extras — `main` reattaches
-them.
+them. For the same reason `--resolves/-r` takes one value (comma list allowed)
+and repeats, instead of `nargs="+"`, which would swallow the content.
+
+`log` inserts the line and closes its `--resolves` items in one transaction: an
+unknown id rolls both back.
 
 ```python tangle:~/.claude/plugins/worklog/bin/worklog
 #!/usr/bin/env python3
@@ -115,6 +140,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 SESSION_STATUS = ("open", "paused", "done", "archived")
@@ -220,6 +246,16 @@ MIGRATIONS = [
       DELETE FROM search_fts WHERE entity = 'log' AND ref_id = old.id;
     END;
     """,
+    # 2: where a log was written (for `claude --resume`), what closed an open
+    # item, and enough workspace context to explain a missing folder.
+    """
+    ALTER TABLE logs ADD COLUMN cwd TEXT;
+    ALTER TABLE logs ADD COLUMN resolved_by INTEGER
+      REFERENCES logs(id) ON DELETE SET NULL;
+    ALTER TABLE workspaces ADD COLUMN host TEXT;
+    ALTER TABLE workspaces ADD COLUMN main_path TEXT;
+    CREATE INDEX logs_claude ON logs(claude_session, created_at);
+    """,
 ]
 
 
@@ -313,21 +349,75 @@ def git(path, *args):
 
 
 def detect_workspace(path):
-    """Return dict(kind, path, repo_remote, branch) for a directory."""
+    """Return dict(kind, path, repo_remote, branch, main_path, host) for a dir.
+
+    main_path is the main checkout a worktree belongs to (where `git worktree
+    add` recreates it from); None for plain repos and dirs.
+    """
     p = Path(path).expanduser().resolve()
     if not p.is_dir():
         raise UserError(f"not a directory: {p}")
-    top = git(p, "rev-parse", "--show-toplevel")
-    if not top:
-        return {"kind": "dir", "path": str(p), "repo_remote": None, "branch": None}
+    ws = {"kind": "dir", "path": str(p), "repo_remote": None, "branch": None,
+          "main_path": None, "host": hostname()}
+    if not git(p, "rev-parse", "--show-toplevel"):
+        return ws
     git_dir = git(p, "rev-parse", "--absolute-git-dir")
     common = git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    kind = "worktree" if git_dir and common and git_dir != common else "repo"
-    branch = git(p, "symbolic-ref", "--short", "-q", "HEAD") or git(
+    if git_dir and common and git_dir != common:
+        ws["kind"] = "worktree"
+        c = Path(common)
+        ws["main_path"] = str(c.parent if c.name == ".git" else c)
+    else:
+        ws["kind"] = "repo"
+    ws["branch"] = current_branch(p)
+    ws["repo_remote"] = git(p, "remote", "get-url", "origin")
+    return ws
+
+
+def current_branch(p):
+    return git(p, "symbolic-ref", "--short", "-q", "HEAD") or git(
         p, "rev-parse", "--short", "HEAD"
     )
-    remote = git(p, "remote", "get-url", "origin")
-    return {"kind": kind, "path": str(p), "repo_remote": remote, "branch": branch}
+
+
+def hostname():
+    return socket.gethostname()
+
+
+def local_ts(ts, seconds=False):
+    """Stored UTC 'YYYY-MM-DD HH:MM:SS' → local time for display."""
+    if not ts:
+        return ""
+    t = datetime.fromisoformat(ts).replace(tzinfo=timezone.utc).astimezone()
+    return t.strftime("%Y-%m-%d %H:%M:%S" if seconds else "%Y-%m-%d %H:%M")
+
+
+def claude_session_id():
+    return os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get(
+        "CLAUDE_SESSION_ID"
+    )
+
+
+def find_transcript(session_id):
+    """Claude Code keeps transcripts at <config>/projects/<encoded cwd>/<id>.jsonl."""
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    return next(iter((base / "projects").glob(f"*/{session_id}.jsonl")), None)
+
+
+def transcript_cwd(path):
+    """First `cwd` recorded in a transcript: the folder `claude --resume` needs."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError):
+                    continue
+                if cwd:
+                    return cwd
+    except OSError:
+        pass
+    return None
 
 
 def touch(conn, session_id=None, task_id=None):
@@ -381,7 +471,7 @@ def cmd_session_ls(conn, args):
     sql += " ORDER BY updated_at DESC, id DESC"
     rows = conn.execute(sql, params).fetchall()
     lines = [
-        f"{fmt_id('session', r['id']):<6} {r['status']:<8} {r['updated_at'][:16]}  "
+        f"{fmt_id('session', r['id']):<6} {r['status']:<8} {local_ts(r['updated_at'])}  "
         f"{r['title']}  ({r['ntasks']} tasks{', shared' if r['share_context'] else ''})"
         for r in rows
     ]
@@ -398,7 +488,7 @@ def cmd_session_show(conn, args):
     data["tasks"] = [rowdict(t, "task") for t in tasks]
     lines = [
         f"{fmt_id('session', sid)} [{s['status']}] {s['title']}",
-        f"share_context: {bool(s['share_context'])}  updated: {s['updated_at']}",
+        f"share_context: {bool(s['share_context'])}  updated: {local_ts(s['updated_at'])}",
     ]
     if s["summary"]:
         lines.append(f"summary: {s['summary']}")
@@ -494,11 +584,14 @@ def cmd_ws_add(conn, args):
     ws = detect_workspace(args.path or os.getcwd())
     with conn:
         conn.execute(
-            """INSERT INTO workspaces(task_id, kind, path, repo_remote, branch, note)
-               VALUES (:task_id, :kind, :path, :repo_remote, :branch, :note)
+            """INSERT INTO workspaces(task_id, kind, path, repo_remote, branch,
+                                      main_path, host, note)
+               VALUES (:task_id, :kind, :path, :repo_remote, :branch,
+                       :main_path, :host, :note)
                ON CONFLICT(task_id, path) DO UPDATE SET
                  kind = excluded.kind, repo_remote = excluded.repo_remote,
-                 branch = excluded.branch,
+                 branch = excluded.branch, main_path = excluded.main_path,
+                 host = excluded.host,
                  note = CASE WHEN excluded.note != '' THEN excluded.note ELSE note END""",
             {**ws, "task_id": tid, "note": args.note or ""},
         )
@@ -537,14 +630,21 @@ def cmd_ws_rm(conn, args):
 
 
 def workspace_status(row):
+    """Live check: ok | now on <branch> | on host <h> | MISSING [— hint]."""
     p = Path(row["path"])
     if not p.is_dir():
+        if row["host"] and row["host"] != hostname():
+            return f"on host {row['host']}"
+        main = row["main_path"]
+        if row["kind"] == "worktree" and main and Path(main).is_dir():
+            return (
+                f"MISSING — recreate: git -C {main} worktree add {row['path']}"
+                f" {row['branch'] or ''}".rstrip()
+            )
         return "MISSING"
     if row["kind"] == "dir" or not row["branch"]:
         return "ok"
-    cur = git(p, "symbolic-ref", "--short", "-q", "HEAD") or git(
-        p, "rev-parse", "--short", "HEAD"
-    )
+    cur = current_branch(p)
     return "ok" if cur == row["branch"] else f"now on {cur}"
 
 
@@ -552,6 +652,10 @@ def fmt_workspace(r, live=False):
     s = f"{fmt_id('workspace', r['id']):<6} {r['kind']:<8} {r['path']}"
     if r["branch"]:
         s += f" [{r['branch']}]"
+    if r["main_path"]:
+        s += f" (of {r['main_path']})"
+    if r["host"] and r["host"] != hostname():
+        s += f" @{r['host']}"
     if r["repo_remote"]:
         s += f" <{r['repo_remote']}>"
     if r["note"]:
@@ -573,23 +677,47 @@ def cmd_log(conn, args):
         get_session(conn, n)
         sid, tid = n, None
     content = read_content(args.content)
+    closes = [parse_id(i, "log") for i in args.resolves or []]
     with conn:
         cur = conn.execute(
-            """INSERT INTO logs(session_id, task_id, kind, topic, content, claude_session, host)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO logs(session_id, task_id, kind, topic, content,
+                                claude_session, host, cwd)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 sid,
                 tid,
                 args.kind,
                 args.topic or "",
                 content,
-                args.claude_session or os.environ.get("CLAUDE_SESSION_ID"),
-                socket.gethostname(),
+                args.claude_session or claude_session_id(),
+                hostname(),
+                os.getcwd(),
             ),
         )
+        resolve_logs(conn, closes, by=cur.lastrowid)
         touch(conn, session_id=sid, task_id=tid)
     row = conn.execute("SELECT * FROM logs WHERE id = ?", (cur.lastrowid,)).fetchone()
-    out(args, rowdict(row, "log"), fmt_id("log", row["id"]))
+    text = fmt_id("log", row["id"])
+    if closes:
+        text += " (resolves " + " ".join(fmt_id("log", i) for i in closes) + ")"
+    out(args, rowdict(row, "log"), text)
+
+
+def resolve_logs(conn, ids, by=None):
+    """Close open items; `by` is the log that closed them. Already-closed
+    items keep their original resolver."""
+    for lid in ids:
+        if lid == by:
+            raise UserError(f"{fmt_id('log', lid)} cannot resolve itself")
+        cur = conn.execute(
+            """UPDATE logs SET resolved_at = datetime('now'), resolved_by = ?
+               WHERE id = ? AND resolved_at IS NULL""",
+            (by, lid),
+        )
+        if not cur.rowcount and not conn.execute(
+            "SELECT 1 FROM logs WHERE id = ?", (lid,)
+        ).fetchone():
+            raise UserError(f"no such log: {fmt_id('log', lid)}")
 
 
 def cmd_log_rm(conn, args):
@@ -603,13 +731,9 @@ def cmd_log_rm(conn, args):
 
 def cmd_resolve(conn, args):
     ids = [parse_id(i, "log") for i in args.ids]
+    by = parse_id(args.by, "log") if args.by else None
     with conn:
-        for lid in ids:
-            cur = conn.execute(
-                "UPDATE logs SET resolved_at = datetime('now') WHERE id = ?", (lid,)
-            )
-            if not cur.rowcount:
-                raise UserError(f"no such log: {fmt_id('log', lid)}")
+        resolve_logs(conn, ids, by=by)
     refs = [fmt_id("log", i) for i in ids]
     out(args, {"resolved": refs}, "resolved " + " ".join(refs))
 
@@ -617,8 +741,10 @@ def cmd_resolve(conn, args):
 def fmt_log(r):
     scope = fmt_id("task", r["task_id"]) if r["task_id"] else fmt_id("session", r["session_id"])
     topic = f" #{r['topic']}" if r["topic"] else ""
-    done = " (resolved)" if r["resolved_at"] else ""
-    return f"- {fmt_id('log', r['id'])} {r['created_at'][:16]} {scope} [{r['kind']}]{topic} {r['content']}{done}"
+    done = ""
+    if r["resolved_at"]:
+        done = f" (resolved by {fmt_id('log', r['resolved_by'])})" if r["resolved_by"] else " (resolved)"
+    return f"- {fmt_id('log', r['id'])} {local_ts(r['created_at'])} {scope} [{r['kind']}]{topic} {r['content']}{done}"
 
 
 # --- search / here ----------------------------------------------------------
@@ -705,15 +831,80 @@ def cmd_here(conn, args):
 # --- resume -----------------------------------------------------------------
 
 
-def cmd_resume(conn, args):
-    kind, n = parse_ref(args.ref)
-    focus_task = None
-    if kind == "task":
-        focus_task = get_task(conn, n)
-        sid = focus_task["session_id"]
-    else:
-        sid = n
+def log_scope(conn, ref):
+    """Resolve S<n>/T<n> → (session, focus_task, where-sql, params).
+
+    In scope: the whole session, or the focus task + session-level logs
+    (+ sibling tasks when share_context).
+    """
+    kind, n = parse_ref(ref)
+    focus_task = get_task(conn, n) if kind == "task" else None
+    sid = focus_task["session_id"] if focus_task else n
     s = get_session(conn, sid)
+    if focus_task and not s["share_context"]:
+        return s, focus_task, "session_id = ? AND (task_id IS NULL OR task_id = ?)", (
+            sid,
+            focus_task["id"],
+        )
+    return s, focus_task, "session_id = ?", (sid,)
+
+
+def claude_sessions(conn, scope_sql, scope_params):
+    """Claude sessions that wrote logs in scope, newest first, each with the
+    folder `claude --resume` must run in and whether this host has it."""
+    rows = conn.execute(
+        f"""SELECT claude_session AS id, max(created_at) AS last_at,
+                   min(created_at) AS first_at, count(*) AS nlogs,
+                   (SELECT host FROM logs x WHERE x.claude_session = l.claude_session
+                    ORDER BY x.id DESC LIMIT 1) AS host,
+                   (SELECT cwd FROM logs x WHERE x.claude_session = l.claude_session
+                    ORDER BY x.id DESC LIMIT 1) AS cwd
+            FROM logs l WHERE {scope_sql} AND claude_session IS NOT NULL
+            GROUP BY claude_session ORDER BY last_at DESC""",
+        scope_params,
+    ).fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        transcript = find_transcript(d["id"])
+        d["transcript"] = str(transcript) if transcript else None
+        if transcript:
+            d["cwd"] = transcript_cwd(transcript) or d["cwd"]
+            d["where"] = "local"
+        elif d["host"] and d["host"] != hostname():
+            d["where"] = f"host {d['host']}"
+        else:
+            d["where"] = "transcript missing"
+        d["command"] = (
+            f"cd {d['cwd']} && claude --resume {d['id']}" if d["cwd"] else
+            f"claude --resume {d['id']}"
+        )
+        result.append(d)
+    return result
+
+
+def cmd_claude(conn, args):
+    _, _, scope_sql, params = log_scope(conn, args.ref)
+    sessions = claude_sessions(conn, scope_sql, params)
+    if args.last:
+        local = [d for d in sessions if d["where"] == "local"]
+        if not local:
+            raise UserError(f"no resumable Claude session on this host for {args.ref}")
+        out(args, local[0], local[0]["command"])
+        return
+    lines = []
+    for d in sessions:
+        lines.append(
+            f"{d['id']}  {local_ts(d['last_at'])}  {d['nlogs']} logs  "
+            f"{d['host'] or '?'}:{d['cwd'] or '?'}  ({d['where']})"
+        )
+        lines.append(f"  {d['command']}")
+    out(args, sessions, "\n".join(lines) or "(no Claude sessions recorded)")
+
+
+def cmd_resume(conn, args):
+    s, focus_task, scope_sql, scope_params = log_scope(conn, args.ref)
+    sid = s["id"]
     tasks = conn.execute(
         "SELECT * FROM tasks WHERE session_id = ? ORDER BY id", (sid,)
     ).fetchall()
@@ -725,15 +916,6 @@ def cmd_resume(conn, args):
     ):
         ws_by_task.setdefault(w["task_id"], []).append(w)
 
-    # Which logs are in scope: whole session, or focus task + session-level
-    # (+ sibling tasks when share_context).
-    if focus_task and not s["share_context"]:
-        scope_sql = "session_id = ? AND (task_id IS NULL OR task_id = ?)"
-        scope_params = (sid, focus_task["id"])
-    else:
-        scope_sql = "session_id = ?"
-        scope_params = (sid,)
-
     open_items = conn.execute(
         f"""SELECT * FROM logs WHERE {scope_sql} AND kind IN ('next', 'blocker')
             AND resolved_at IS NULL
@@ -742,10 +924,15 @@ def cmd_resume(conn, args):
             ORDER BY created_at, id""",
         scope_params,
     ).fetchall()
+    # Open items have their own section; keep them out of the recent list.
+    open_ids = [r["id"] for r in open_items]
     recent = conn.execute(
-        f"SELECT * FROM logs WHERE {scope_sql} ORDER BY created_at DESC, id DESC LIMIT ?",
-        (*scope_params, args.logs),
+        f"""SELECT * FROM logs WHERE {scope_sql}
+            AND id NOT IN ({",".join("?" * len(open_ids))})
+            ORDER BY created_at DESC, id DESC LIMIT ?""",
+        (*scope_params, *open_ids, args.logs),
     ).fetchall()[::-1]
+    claude = claude_sessions(conn, scope_sql, scope_params)
 
     data = {
         "session": rowdict(s, "session"),
@@ -762,13 +949,20 @@ def cmd_resume(conn, args):
         ],
         "open_items": [rowdict(r, "log") for r in open_items],
         "recent_logs": [rowdict(r, "log") for r in recent],
+        "last_claude_session": claude[0] if claude else None,
     }
 
     L = [f"# {fmt_id('session', sid)}: {s['title']}", ""]
     L.append(
         f"status: {s['status']} · share_context: {bool(s['share_context'])} · "
-        f"updated: {s['updated_at']}"
+        f"updated: {local_ts(s['updated_at'])}"
     )
+    if claude:
+        c = claude[0]
+        L.append(
+            f"last Claude session: {c['id']} ({c['host'] or '?'}:{c['cwd'] or '?'},"
+            f" {c['where']}) · all: `worklog claude {args.ref}`"
+        )
     if focus_task:
         L.append(f"focus: {fmt_id('task', focus_task['id'])} {focus_task['title']}")
     if s["summary"]:
@@ -872,7 +1066,14 @@ def build_parser():
     x.add_argument("content", nargs="*", help="text, or '-' / omitted to read stdin")
     x.add_argument("--kind", "-k", choices=LOG_KINDS, default="note")
     x.add_argument("--topic", "-t")
-    x.add_argument("--claude-session", help="Claude session id (default $CLAUDE_SESSION_ID)")
+    x.add_argument(
+        "--resolves", "-r", action="append", type=lambda v: v.split(","),
+        metavar="L<n>[,L<n>]", help="open items this line closes (repeatable)",
+    )
+    x.add_argument(
+        "--claude-session",
+        help="Claude session id (default $CLAUDE_CODE_SESSION_ID)",
+    )
     x.set_defaults(fn=cmd_log)
     x = sub.add_parser("log-rm", help="delete log line")
     x.add_argument("id")
@@ -880,7 +1081,16 @@ def build_parser():
 
     x = sub.add_parser("resolve", help="close next/blocker log lines")
     x.add_argument("ids", nargs="+")
+    x.add_argument("--by", metavar="L<n>", help="log line that closed them")
     x.set_defaults(fn=cmd_resolve)
+
+    x = sub.add_parser("claude", help="Claude sessions that logged here + resume command")
+    x.add_argument("ref", help="S<n> or T<n>")
+    x.add_argument(
+        "--last", action="store_true",
+        help="print only the resume command of the newest session on this host",
+    )
+    x.set_defaults(fn=cmd_claude)
 
     x = sub.add_parser("search", help="full-text search (FTS5)")
     x.add_argument("query")
@@ -911,6 +1121,8 @@ def main(argv=None):
         if args.cmd != "log" or any(e.startswith("-") and e != "-" for e in extra):
             parser.error(f"unrecognized arguments: {' '.join(extra)}")
         args.content = [*args.content, *extra]
+    if getattr(args, "resolves", None):
+        args.resolves = [i for group in args.resolves for i in group if i]
     try:
         conn = connect(args.db)
         args.fn(conn, args)
@@ -952,14 +1164,15 @@ Add `--json` before the subcommand for machine-readable output.
 
 ## Model
 
-* Session `S<n>` — one piece of work; holds tasks. `share_context` → tasks see
-  each other's logs on resume.
+* Session `S<n>` — one piece of work; holds tasks. `share_context` → `resume
+  T<n>` also shows sibling tasks' logs.
 * Task `T<n>` — status `todo|active|blocked|done`; has workspaces.
-* Workspace `W<n>` — folder/repo/worktree a task touches (git remote + branch
-  detected automatically).
+* Workspace `W<n>` — folder/repo/worktree a task touches (git remote, branch,
+  host, worktree main checkout detected automatically).
 * Log `L<n>` — one line on a session or task. Kinds: `note`, `decision`,
   `blocker`, `next`, `done`, `ref`. Open `next`/`blocker` items show first on
-  resume until `resolve`d or their task is `done`.
+  resume until resolved or their task is `done`. Each line records the Claude
+  session id, host and cwd automatically.
 
 ## Commands
 
@@ -971,11 +1184,13 @@ wl task add S<n> TITLE [--status S] [--summary S]
 wl task ls [S<n>] [--status S | --all]
 wl task set T<n> [--title|--status|--summary]
 wl ws add T<n> [PATH=cwd] [--note N]     wl ws ls T<n>     wl ws rm W<n>
-wl log S<n>|T<n> [-k KIND] [-t TOPIC] CONTENT...   (or content on stdin)
-wl resolve L<n>...                       wl log-rm L<n>
+wl log S<n>|T<n> [-k KIND] [-t TOPIC] [-r L<n>[,L<n>]] CONTENT...
+                                         # content may come on stdin; -r closes items
+wl resolve L<n>... [--by L<n>]           wl log-rm L<n>
 wl search QUERY [--session S<n>] [--limit N]   # FTS5; words ANDed; prefix*
 wl here [PATH]                           # sessions/tasks registered for cwd
 wl resume S<n>|T<n> [--logs N]           # markdown context bundle
+wl claude S<n>|T<n> [--last]             # Claude sessions + `claude --resume` cmd
 ~~~
 
 ## Writing good log lines
@@ -987,7 +1202,9 @@ wl resume S<n>|T<n> [--logs N]           # markdown context bundle
 * Use `-t` for a short topic (`auth`, `ci`, `db-schema`) to group lines.
 * Log on the task when it is task-specific, on the session when it spans tasks.
 * Never log secrets, tokens or credentials.
-* When an open `next`/`blocker` is handled, `wl resolve` it.
+* When an open `next`/`blocker` is handled, log the outcome with
+  `-k done -r L<n>` so the item closes and points at what closed it. Use bare
+  `wl resolve L<n>` only for items dropped without an outcome.
 
 If no session/task is known in this conversation, run `wl here` and
 `wl session ls`, and ask the user which one to use instead of guessing.
@@ -1054,10 +1271,13 @@ CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
      use it; otherwise list the candidates and ask.
 2. Run `wl resume <ref>` and read the whole output — it is the memory.
 3. Check workspaces in the output:
-   * `MISSING` → tell the user; the folder may live on another machine (match by
-     remote) or was removed.
+   * `on host <h>` → the folder lives on another machine; match by remote here.
+   * `MISSING — recreate: …` → a removed worktree; offer to run the command.
+   * `MISSING` → tell the user; the folder was moved or removed.
    * `now on <branch>` → note the mismatch; ask before switching branches.
    * Path outside this session's working directory → suggest `/add-dir <path>`.
+   * `last Claude session:` → mention it; the user can reopen the old
+     conversation with `worklog claude <ref> --last` (prints the command).
 4. Reply briefly:
    * Goal (session title/summary) and task statuses.
    * Open next steps / blockers, in order.
@@ -1099,9 +1319,13 @@ CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
    Skip chatter, dead ends that taught nothing, and secrets.
 4. Write them with `wl log T<n> -k <kind> -t <topic> "<content>"` (session-level
    facts on `S<n>`). Several tasks touched → log on each.
-5. `wl resolve` open `next`/`blocker` items that are now handled.
+5. Close open `next`/`blocker` items that are now handled: the `done` line for
+   the outcome carries `-r L<n>[,L<n>]`. Items dropped without an outcome →
+   `wl resolve L<n>`. Check the resume output for items finished earlier in
+   this conversation, not only by the last step.
 6. Update state: `wl task set T<n> --status ... --summary "<current state>"` and
-   add new tasks (`wl task add`) the work spawned.
+   add new tasks (`wl task add`) the work spawned. The summary says where the
+   task stands; do not copy open `next` items into it (they go stale there).
 7. `wl ws add T<n> <path>` for folders/repos/worktrees worked in that are not yet
    registered.
 8. Show a compact list of what was written (IDs + one line each).
@@ -1112,7 +1336,8 @@ CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
 `python3 -m unittest ~/dev/dotfiles/dist/claude/plugins/worklog/tests/test_worklog.py`
 
 Each test uses a throwaway database. The workspace test builds a real git repo and
-worktree in a temp folder.
+worktree in a temp folder; the Claude-session test fakes a transcript under a temp
+`CLAUDE_CONFIG_DIR`.
 
 ```python tangle:~/.claude/plugins/worklog/tests/test_worklog.py
 """Tests for bin/worklog. Run: python3 -m unittest <path>/tests/test_worklog.py"""
@@ -1125,6 +1350,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent.parent / "bin" / "worklog"
@@ -1203,8 +1429,9 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(own, {"backend note", "session note"})
         self.run_cli("session", "set", "S1", "--share")
         shared = self.js("resume", "T1")
-        self.assertIn("frontend blocked", {l["content"] for l in shared["recent_logs"]})
         self.assertEqual([l["ref"] for l in shared["open_items"]], ["L2"])
+        # open items are listed once, not again under recent
+        self.assertNotIn("L2", [l["ref"] for l in shared["recent_logs"]])
 
     def test_open_items_close_on_resolve_or_task_done(self):
         self.seed()
@@ -1213,6 +1440,65 @@ class WorklogTest(unittest.TestCase):
         self.run_cli("resolve", "L1")
         self.run_cli("task", "set", "T2", "--status", "done")
         self.assertEqual(self.js("resume", "S1")["open_items"], [])
+
+    def test_log_resolves_links_items(self):
+        self.seed()
+        self.run_cli("log", "T1", "-k", "next", "a")
+        self.run_cli("log", "T1", "-k", "next", "b")
+        self.run_cli("log", "T1", "-k", "blocker", "c")
+        out = self.run_cli("log", "T1", "-k", "done", "-r", "L1,L2", "did", "a+b")
+        self.assertEqual(out, "L4 (resolves L1 L2)")
+        r = self.js("resume", "T1")
+        self.assertEqual([l["ref"] for l in r["open_items"]], ["L3"])
+        by = {l["ref"]: l["resolved_by"] for l in r["recent_logs"]}
+        self.assertEqual((by["L1"], by["L2"]), (4, 4))
+        self.assertIn("(resolved by L4)", self.run_cli("resume", "T1"))
+        # re-resolving keeps the first resolver; unknown ids fail atomically
+        self.run_cli("resolve", "L1", "L3", "--by", "L2")
+        logs = {l["ref"]: l for l in self.js("resume", "T1")["recent_logs"]}
+        self.assertEqual((logs["L1"]["resolved_by"], logs["L3"]["resolved_by"]), (4, 2))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                wl.main(["--db", self.db, "log", "T1", "-k", "done", "-r", "L99", "x"]), 1
+            )
+        self.assertNotIn("L5", [l["ref"] for l in self.js("resume", "T1")["recent_logs"]])
+
+    def test_claude_session_tracking(self):
+        home = self.dir / "claude"
+        proj = home / "projects" / "-work"
+        proj.mkdir(parents=True)
+        (proj / "abc.jsonl").write_text(
+            '{"type":"summary"}\n{"cwd":"/work","sessionId":"abc"}\n'
+        )
+        env = {"CLAUDE_CONFIG_DIR": str(home), "CLAUDE_CODE_SESSION_ID": "abc"}
+        self.seed()
+        with unittest.mock.patch.dict("os.environ", env):
+            self.run_cli("log", "T1", "first")
+        with unittest.mock.patch.dict("os.environ", {**env, "CLAUDE_CODE_SESSION_ID": "gone"}):
+            self.run_cli("log", "T1", "second")
+        with unittest.mock.patch.dict("os.environ", env):
+            sessions = self.js("claude", "S1")
+            self.assertEqual([s["id"] for s in sessions], ["gone", "abc"])
+            self.assertEqual(sessions[0]["where"], "transcript missing")
+            self.assertEqual(sessions[1]["cwd"], "/work")
+            self.assertEqual(
+                self.run_cli("claude", "S1", "--last"), "cd /work && claude --resume abc"
+            )
+            r = self.js("resume", "T1")
+        self.assertEqual(r["last_claude_session"]["id"], "gone")
+        self.assertEqual(r["recent_logs"][0]["claude_session"], "abc")
+        self.assertTrue(r["recent_logs"][0]["cwd"])
+
+    def test_migration_from_v1(self):
+        conn = wl.sqlite3.connect(self.db)
+        conn.executescript(wl.MIGRATIONS[0])
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute("INSERT INTO sessions(title) VALUES ('old')")
+        conn.commit()
+        conn.close()
+        self.run_cli("task", "add", "S1", "t")
+        self.run_cli("log", "T1", "-k", "next", "still works")
+        self.assertEqual(len(self.js("resume", "S1")["open_items"]), 1)
 
     def test_migration_idempotent(self):
         self.seed()
@@ -1238,8 +1524,10 @@ class WorklogTest(unittest.TestCase):
         r = self.js("ws", "add", "T1", str(repo))
         self.assertEqual((r["kind"], r["branch"]), ("repo", "main"))
         self.assertEqual(r["repo_remote"], "git@example:r.git")
+        self.assertEqual((r["main_path"], r["host"]), (None, wl.hostname()))
         w = self.js("ws", "add", "T1", str(wt), "--note", "feature tree")
         self.assertEqual((w["kind"], w["branch"]), ("worktree", "feat"))
+        self.assertEqual(w["main_path"], str(repo.resolve()))
         self.assertEqual(self.js("ws", "add", "T2", str(plain))["kind"], "dir")
         # re-adding upserts instead of duplicating
         self.js("ws", "add", "T1", str(repo))
@@ -1258,6 +1546,23 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(live[str(repo.resolve())], "now on other")
         self.assertEqual(live[str(wt.resolve())], "ok")
         self.assertEqual(live[str(plain.resolve())], "MISSING")
+
+        # removed worktree → hint to recreate from the main checkout
+        subprocess.run([*g, "worktree", "remove", str(wt)], check=True)
+        # folder registered on another machine → not reported as missing
+        conn = wl.connect(self.db)
+        with conn:
+            conn.execute("UPDATE workspaces SET host = 'laptop' WHERE kind = 'dir'")
+        live = {
+            w["path"]: w["live"]
+            for t in self.js("resume", "S1")["tasks"]
+            for w in t["workspaces"]
+        }
+        self.assertEqual(
+            live[str(wt.resolve())],
+            f"MISSING — recreate: git -C {repo.resolve()} worktree add {wt.resolve()} feat",
+        )
+        self.assertEqual(live[str(plain.resolve())], "on host laptop")
 
 
 if __name__ == "__main__":

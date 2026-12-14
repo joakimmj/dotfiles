@@ -15,14 +15,15 @@ Add `--json` before the subcommand for machine-readable output.
 
 ## Model
 
-* Session `S<n>` — one piece of work; holds tasks. `share_context` → tasks see
-  each other's logs on resume.
+* Session `S<n>` — one piece of work; holds tasks. `share_context` → `resume
+  T<n>` also shows sibling tasks' logs.
 * Task `T<n>` — status `todo|active|blocked|done`; has workspaces.
-* Workspace `W<n>` — folder/repo/worktree a task touches (git remote + branch
-  detected automatically).
+* Workspace `W<n>` — folder/repo/worktree a task touches (git remote, branch,
+  host, worktree main checkout detected automatically).
 * Log `L<n>` — one line on a session or task. Kinds: `note`, `decision`,
   `blocker`, `next`, `done`, `ref`. Open `next`/`blocker` items show first on
-  resume until `resolve`d or their task is `done`.
+  resume until resolved or their task is `done`. Each line records the Claude
+  session id, host and cwd automatically.
 
 ## Commands
 
@@ -34,11 +35,13 @@ wl task add S<n> TITLE [--status S] [--summary S]
 wl task ls [S<n>] [--status S | --all]
 wl task set T<n> [--title|--status|--summary]
 wl ws add T<n> [PATH=cwd] [--note N]     wl ws ls T<n>     wl ws rm W<n>
-wl log S<n>|T<n> [-k KIND] [-t TOPIC] CONTENT...   (or content on stdin)
-wl resolve L<n>...                       wl log-rm L<n>
+wl log S<n>|T<n> [-k KIND] [-t TOPIC] [-r L<n>[,L<n>]] CONTENT...
+                                         # content may come on stdin; -r closes items
+wl resolve L<n>... [--by L<n>]           wl log-rm L<n>
 wl search QUERY [--session S<n>] [--limit N]   # FTS5; words ANDed; prefix*
 wl here [PATH]                           # sessions/tasks registered for cwd
 wl resume S<n>|T<n> [--logs N]           # markdown context bundle
+wl claude S<n>|T<n> [--last]             # Claude sessions + `claude --resume` cmd
 ~~~
 
 ## Writing good log lines
@@ -50,7 +53,9 @@ wl resume S<n>|T<n> [--logs N]           # markdown context bundle
 * Use `-t` for a short topic (`auth`, `ci`, `db-schema`) to group lines.
 * Log on the task when it is task-specific, on the session when it spans tasks.
 * Never log secrets, tokens or credentials.
-* When an open `next`/`blocker` is handled, `wl resolve` it.
+* When an open `next`/`blocker` is handled, log the outcome with
+  `-k done -r L<n>` so the item closes and points at what closed it. Use bare
+  `wl resolve L<n>` only for items dropped without an outcome.
 
 If no session/task is known in this conversation, run `wl here` and
 `wl session ls`, and ask the user which one to use instead of guessing.

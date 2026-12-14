@@ -8,6 +8,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent.parent / "bin" / "worklog"
@@ -86,8 +87,9 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(own, {"backend note", "session note"})
         self.run_cli("session", "set", "S1", "--share")
         shared = self.js("resume", "T1")
-        self.assertIn("frontend blocked", {l["content"] for l in shared["recent_logs"]})
         self.assertEqual([l["ref"] for l in shared["open_items"]], ["L2"])
+        # open items are listed once, not again under recent
+        self.assertNotIn("L2", [l["ref"] for l in shared["recent_logs"]])
 
     def test_open_items_close_on_resolve_or_task_done(self):
         self.seed()
@@ -96,6 +98,65 @@ class WorklogTest(unittest.TestCase):
         self.run_cli("resolve", "L1")
         self.run_cli("task", "set", "T2", "--status", "done")
         self.assertEqual(self.js("resume", "S1")["open_items"], [])
+
+    def test_log_resolves_links_items(self):
+        self.seed()
+        self.run_cli("log", "T1", "-k", "next", "a")
+        self.run_cli("log", "T1", "-k", "next", "b")
+        self.run_cli("log", "T1", "-k", "blocker", "c")
+        out = self.run_cli("log", "T1", "-k", "done", "-r", "L1,L2", "did", "a+b")
+        self.assertEqual(out, "L4 (resolves L1 L2)")
+        r = self.js("resume", "T1")
+        self.assertEqual([l["ref"] for l in r["open_items"]], ["L3"])
+        by = {l["ref"]: l["resolved_by"] for l in r["recent_logs"]}
+        self.assertEqual((by["L1"], by["L2"]), (4, 4))
+        self.assertIn("(resolved by L4)", self.run_cli("resume", "T1"))
+        # re-resolving keeps the first resolver; unknown ids fail atomically
+        self.run_cli("resolve", "L1", "L3", "--by", "L2")
+        logs = {l["ref"]: l for l in self.js("resume", "T1")["recent_logs"]}
+        self.assertEqual((logs["L1"]["resolved_by"], logs["L3"]["resolved_by"]), (4, 2))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                wl.main(["--db", self.db, "log", "T1", "-k", "done", "-r", "L99", "x"]), 1
+            )
+        self.assertNotIn("L5", [l["ref"] for l in self.js("resume", "T1")["recent_logs"]])
+
+    def test_claude_session_tracking(self):
+        home = self.dir / "claude"
+        proj = home / "projects" / "-work"
+        proj.mkdir(parents=True)
+        (proj / "abc.jsonl").write_text(
+            '{"type":"summary"}\n{"cwd":"/work","sessionId":"abc"}\n'
+        )
+        env = {"CLAUDE_CONFIG_DIR": str(home), "CLAUDE_CODE_SESSION_ID": "abc"}
+        self.seed()
+        with unittest.mock.patch.dict("os.environ", env):
+            self.run_cli("log", "T1", "first")
+        with unittest.mock.patch.dict("os.environ", {**env, "CLAUDE_CODE_SESSION_ID": "gone"}):
+            self.run_cli("log", "T1", "second")
+        with unittest.mock.patch.dict("os.environ", env):
+            sessions = self.js("claude", "S1")
+            self.assertEqual([s["id"] for s in sessions], ["gone", "abc"])
+            self.assertEqual(sessions[0]["where"], "transcript missing")
+            self.assertEqual(sessions[1]["cwd"], "/work")
+            self.assertEqual(
+                self.run_cli("claude", "S1", "--last"), "cd /work && claude --resume abc"
+            )
+            r = self.js("resume", "T1")
+        self.assertEqual(r["last_claude_session"]["id"], "gone")
+        self.assertEqual(r["recent_logs"][0]["claude_session"], "abc")
+        self.assertTrue(r["recent_logs"][0]["cwd"])
+
+    def test_migration_from_v1(self):
+        conn = wl.sqlite3.connect(self.db)
+        conn.executescript(wl.MIGRATIONS[0])
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute("INSERT INTO sessions(title) VALUES ('old')")
+        conn.commit()
+        conn.close()
+        self.run_cli("task", "add", "S1", "t")
+        self.run_cli("log", "T1", "-k", "next", "still works")
+        self.assertEqual(len(self.js("resume", "S1")["open_items"]), 1)
 
     def test_migration_idempotent(self):
         self.seed()
@@ -121,8 +182,10 @@ class WorklogTest(unittest.TestCase):
         r = self.js("ws", "add", "T1", str(repo))
         self.assertEqual((r["kind"], r["branch"]), ("repo", "main"))
         self.assertEqual(r["repo_remote"], "git@example:r.git")
+        self.assertEqual((r["main_path"], r["host"]), (None, wl.hostname()))
         w = self.js("ws", "add", "T1", str(wt), "--note", "feature tree")
         self.assertEqual((w["kind"], w["branch"]), ("worktree", "feat"))
+        self.assertEqual(w["main_path"], str(repo.resolve()))
         self.assertEqual(self.js("ws", "add", "T2", str(plain))["kind"], "dir")
         # re-adding upserts instead of duplicating
         self.js("ws", "add", "T1", str(repo))
@@ -141,6 +204,23 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(live[str(repo.resolve())], "now on other")
         self.assertEqual(live[str(wt.resolve())], "ok")
         self.assertEqual(live[str(plain.resolve())], "MISSING")
+
+        # removed worktree → hint to recreate from the main checkout
+        subprocess.run([*g, "worktree", "remove", str(wt)], check=True)
+        # folder registered on another machine → not reported as missing
+        conn = wl.connect(self.db)
+        with conn:
+            conn.execute("UPDATE workspaces SET host = 'laptop' WHERE kind = 'dir'")
+        live = {
+            w["path"]: w["live"]
+            for t in self.js("resume", "S1")["tasks"]
+            for w in t["workspaces"]
+        }
+        self.assertEqual(
+            live[str(wt.resolve())],
+            f"MISSING — recreate: git -C {repo.resolve()} worktree add {wt.resolve()} feat",
+        )
+        self.assertEqual(live[str(plain.resolve())], "on host laptop")
 
 
 if __name__ == "__main__":

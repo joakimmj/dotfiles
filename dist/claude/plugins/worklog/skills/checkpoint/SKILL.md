@@ -26,9 +26,13 @@ CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
    Skip chatter, dead ends that taught nothing, and secrets.
 4. Write them with `wl log T<n> -k <kind> -t <topic> "<content>"` (session-level
    facts on `S<n>`). Several tasks touched → log on each.
-5. `wl resolve` open `next`/`blocker` items that are now handled.
+5. Close open `next`/`blocker` items that are now handled: the `done` line for
+   the outcome carries `-r L<n>[,L<n>]`. Items dropped without an outcome →
+   `wl resolve L<n>`. Check the resume output for items finished earlier in
+   this conversation, not only by the last step.
 6. Update state: `wl task set T<n> --status ... --summary "<current state>"` and
-   add new tasks (`wl task add`) the work spawned.
+   add new tasks (`wl task add`) the work spawned. The summary says where the
+   task stands; do not copy open `next` items into it (they go stale there).
 7. `wl ws add T<n> <path>` for folders/repos/worktrees worked in that are not yet
    registered.
 8. Show a compact list of what was written (IDs + one line each).

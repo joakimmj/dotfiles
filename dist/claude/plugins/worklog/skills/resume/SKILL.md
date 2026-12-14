@@ -19,10 +19,13 @@ CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
      use it; otherwise list the candidates and ask.
 2. Run `wl resume <ref>` and read the whole output — it is the memory.
 3. Check workspaces in the output:
-   * `MISSING` → tell the user; the folder may live on another machine (match by
-     remote) or was removed.
+   * `on host <h>` → the folder lives on another machine; match by remote here.
+   * `MISSING — recreate: …` → a removed worktree; offer to run the command.
+   * `MISSING` → tell the user; the folder was moved or removed.
    * `now on <branch>` → note the mismatch; ask before switching branches.
    * Path outside this session's working directory → suggest `/add-dir <path>`.
+   * `last Claude session:` → mention it; the user can reopen the old
+     conversation with `worklog claude <ref> --last` (prints the command).
 4. Reply briefly:
    * Goal (session title/summary) and task statuses.
    * Open next steps / blockers, in order.
