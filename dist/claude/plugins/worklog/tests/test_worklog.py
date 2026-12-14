@@ -147,6 +147,63 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(r["recent_logs"][0]["claude_session"], "abc")
         self.assertTrue(r["recent_logs"][0]["cwd"])
 
+    def test_status_overview_and_warnings(self):
+        up = self.dir / "up.git"
+        repo = self.dir / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "--bare", str(up)], check=True)
+        g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+        subprocess.run([*g, "init", "-q", "-b", "main"], check=True)
+        subprocess.run([*g, "remote", "add", "origin", str(up)], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+        subprocess.run([*g, "push", "-q", "-u", "origin", "main"], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "ii"], check=True)
+        (repo / "new.txt").write_text("x")
+
+        self.seed()  # T1 active, T2 todo
+        self.run_cli("session", "new", "Other")
+        self.run_cli("ws", "add", "T1", str(repo))
+        self.run_cli("log", "T1", "-k", "next", "wire it")
+        self.run_cli("log", "T2", "-k", "next", "left over")
+        self.run_cli("task", "set", "T2", "--status", "done")
+        self.run_cli("task", "add", "S1", "Infra", "--status", "blocked")
+
+        with unittest.mock.patch("os.getcwd", return_value=str(repo)):
+            allopen = self.js("status")
+        self.assertEqual([(d["ref"], d["here"]) for d in allopen],
+                         [("S1", True), ("S2", False)])
+        s = allopen[0]
+        self.assertEqual(s["task_counts"], {"active": 1, "done": 1, "blocked": 1})
+        self.assertEqual(s["open_items"], 2)
+        self.assertEqual(
+            s["warnings"],
+            ["T2 done but has open items: L2", "T3 blocked but no open blocker logged"],
+        )
+        git = s["tasks"][0]["workspaces"][0]["git"]
+        self.assertEqual(
+            (git["dirty"], git["upstream"], git["ahead"], git["behind"]), (1, True, 1, 0)
+        )
+
+        self.run_cli("task", "set", "T1", "--status", "done")
+        self.run_cli("log", "T1", "-k", "done", "-r", "L1", "wired")
+        w = self.js("status", "T1")[0]
+        self.assertEqual([t["ref"] for t in w["tasks"]], ["T1"])
+        self.assertTrue(
+            any(x.startswith("W1 (T1) task done but 1 uncommitted · ↑1 unpushed")
+                for x in w["warnings"]), w["warnings"],
+        )
+        text = self.run_cli("status", "S1")
+        self.assertIn("! T3 blocked but no open blocker logged", text)
+
+        conn = wl.connect(self.db)
+        with conn:
+            conn.execute("UPDATE logs SET created_at = datetime('now', '-10 days')")
+        self.assertIn("stale: no log for 10d", self.js("status", "S1")[0]["warnings"])
+        self.run_cli("session", "set", "S1", "--status", "done")
+        self.run_cli("session", "set", "S2", "--status", "archived")
+        self.assertEqual(self.js("status"), [])
+        self.assertEqual(len(self.js("status", "--all")), 2)
+
     def test_migration_from_v1(self):
         conn = wl.sqlite3.connect(self.db)
         conn.executescript(wl.MIGRATIONS[0])

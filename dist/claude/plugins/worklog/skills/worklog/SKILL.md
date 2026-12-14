@@ -42,6 +42,7 @@ wl search QUERY [--session S<n>] [--limit N]   # FTS5; words ANDed; prefix*
 wl here [PATH]                           # sessions/tasks registered for cwd
 wl resume S<n>|T<n> [--logs N]           # markdown context bundle
 wl claude S<n>|T<n> [--last]             # Claude sessions + `claude --resume` cmd
+wl status [S<n>|T<n>] [--all] [--stale-days N] # overview + drift warnings
 ~~~
 
 ## Writing good log lines

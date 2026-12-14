@@ -20,6 +20,7 @@ tags: [ai, plugin, worklog, sqlite]
   - [Reference skill](#reference-skill)
   - [Start](#start)
   - [Resume](#resume)
+  - [Status](#status)
   - [Checkpoint](#checkpoint)
 - [Tests](#tests)
 <!-- /TOC -->
@@ -65,6 +66,18 @@ log      L<n>  belongs to a session, optionally a task
   takes the folder from the transcript when it is on this machine, and prints
   `cd <cwd> && claude --resume <id>`.
 * **times** are stored in UTC (`datetime('now')`) and shown in local time.
+* **status** — `worklog status` is the dashboard; `resume` is the context
+  bundle. Status adds git state per workspace (uncommitted files, ahead/behind
+  upstream, last commit; ~3 git calls each) and warns about drift:
+
+  | warning | means |
+  |---|---|
+  | `active but no open next step` | nothing planned for an active task |
+  | `blocked but no open blocker logged` | status and log disagree |
+  | `done but has open items` | items resume hides once the task is done |
+  | `MISSING` / `now on <branch>` | workspace moved or switched |
+  | `task done but … uncommitted/unpushed` | work not landed |
+  | `stale: no log for Nd` | open session untouched for `--stale-days` (7) |
 * **database** — global, not per-repo, since one session spans repos:
   `$WORKLOG_DB`, else `${XDG_DATA_HOME:-~/.local/share}/worklog/worklog.db`.
   Outside the plugin dir, so it survives reinstalls. `worklog path` prints it.
@@ -87,6 +100,7 @@ Bump `version` in the [plugin manifest](#plugin-manifest) on every change, then
 /worklog:start <title>          # new session + task, register cwd
 /worklog:resume [S<n>|T<n>|text] # load context into a fresh Claude session
 /worklog:checkpoint [T<n>]      # distil this conversation into log lines
+/worklog:status [S<n>|T<n>]     # overview + warnings (also model-invocable)
 ```
 
 Outside Claude, run the CLI directly:
@@ -106,7 +120,7 @@ eval "$(worklog claude S1 --last)"   # reopen the last Claude session of S1
 ```json tangle:~/.claude/plugins/worklog/.claude-plugin/plugin.json
 {
   "name": "worklog",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Durable session/task/workspace/log memory (SQLite + FTS5) to resume work across Claude sessions and folders.",
   "author": {
     "name": "zero_ir",
@@ -788,25 +802,7 @@ def cmd_search(conn, args):
 
 def cmd_here(conn, args):
     cwd = Path(args.path or os.getcwd()).expanduser().resolve()
-    info = detect_workspace(cwd)
-    rows = conn.execute(
-        """SELECT w.*, t.title AS task_title, t.status AS task_status,
-                  s.id AS session_id, s.title AS session_title, s.status AS session_status
-           FROM workspaces w JOIN tasks t ON t.id = w.task_id
-           JOIN sessions s ON s.id = t.session_id
-           ORDER BY s.updated_at DESC"""
-    ).fetchall()
-    hits = []
-    for r in rows:
-        wp = Path(r["path"])
-        same_path = cwd == wp or wp in cwd.parents
-        same_repo = (
-            info["repo_remote"]
-            and r["repo_remote"] == info["repo_remote"]
-            and r["branch"] == info["branch"]
-        )
-        if same_path or same_repo:
-            hits.append(r)
+    hits = here_rows(conn, cwd)
     data = [
         {
             "session": fmt_id("session", r["session_id"]),
@@ -826,6 +822,208 @@ def cmd_here(conn, args):
         for d in data
     ]
     out(args, data, "\n".join(lines) or f"(nothing registered for {cwd})")
+
+
+def here_rows(conn, cwd):
+    """Workspaces matching cwd: same folder (or parent), or same remote+branch."""
+    try:
+        info = detect_workspace(cwd)
+    except UserError:
+        info = {"repo_remote": None, "branch": None}
+    rows = conn.execute(
+        """SELECT w.*, t.title AS task_title, t.status AS task_status,
+                  s.id AS session_id, s.title AS session_title, s.status AS session_status
+           FROM workspaces w JOIN tasks t ON t.id = w.task_id
+           JOIN sessions s ON s.id = t.session_id
+           ORDER BY s.updated_at DESC"""
+    ).fetchall()
+    hits = []
+    for r in rows:
+        wp = Path(r["path"])
+        same_path = cwd == wp or wp in cwd.parents
+        same_repo = (
+            info["repo_remote"]
+            and r["repo_remote"] == info["repo_remote"]
+            and r["branch"] == info["branch"]
+        )
+        if same_path or same_repo:
+            hits.append(r)
+    return hits
+
+
+# --- status -----------------------------------------------------------------
+
+
+def ago(ts):
+    """Stored UTC timestamp → '5m ago' / '3h ago' / '4d ago'."""
+    if not ts:
+        return "never"
+    then = datetime.fromisoformat(ts).replace(tzinfo=timezone.utc)
+    s = max(0, int((datetime.now(timezone.utc) - then).total_seconds()))
+    if s < 3600:
+        return f"{s // 60}m ago"
+    if s < 48 * 3600:
+        return f"{s // 3600}h ago"
+    return f"{s // 86400}d ago"
+
+
+def git_state(row):
+    """Uncommitted files, ahead/behind upstream, last commit date; None for dirs
+    and missing paths."""
+    p = Path(row["path"])
+    if row["kind"] == "dir" or not p.is_dir():
+        return None
+    porcelain = git(p, "status", "--porcelain")
+    ab = git(p, "rev-list", "--left-right", "--count", "@{upstream}...HEAD")
+    behind, ahead = (int(x) for x in ab.split()) if ab else (None, None)
+    return {
+        "dirty": len(porcelain.splitlines()) if porcelain is not None else None,
+        "upstream": ab is not None,
+        "ahead": ahead,
+        "behind": behind,
+        "last_commit": git(p, "log", "-1", "--format=%cs"),
+    }
+
+
+def fmt_git(g):
+    if not g:
+        return ""
+    parts = [f"{g['dirty']} uncommitted" if g["dirty"] else "clean"]
+    if not g["upstream"]:
+        parts.append("no upstream")
+    else:
+        if g["ahead"]:
+            parts.append(f"↑{g['ahead']} unpushed")
+        if g["behind"]:
+            parts.append(f"↓{g['behind']} behind")
+    if g["last_commit"]:
+        parts.append(f"last commit {g['last_commit']}")
+    return " · ".join(parts)
+
+
+def session_status(conn, s, focus_task=None, stale_days=7, here_ids=()):
+    """Overview of one session: counts, tasks, workspaces (live + git) and
+    warnings about state that has drifted from the log."""
+    sid = s["id"]
+    tasks = conn.execute(
+        "SELECT * FROM tasks WHERE session_id = ? ORDER BY id", (sid,)
+    ).fetchall()
+    if focus_task:
+        tasks = [t for t in tasks if t["id"] == focus_task["id"]]
+    open_rows = conn.execute(
+        """SELECT * FROM logs WHERE session_id = ? AND kind IN ('next', 'blocker')
+           AND resolved_at IS NULL ORDER BY id""",
+        (sid,),
+    ).fetchall()
+    last_log = conn.execute(
+        "SELECT max(created_at) FROM logs WHERE session_id = ?", (sid,)
+    ).fetchone()[0]
+    claude = claude_sessions(conn, "session_id = ?", (sid,))
+    warnings = []
+    task_data = []
+    counts = {}
+    for t in tasks:
+        tid, tref = t["id"], fmt_id("task", t["id"])
+        counts[t["status"]] = counts.get(t["status"], 0) + 1
+        mine = [r for r in open_rows if r["task_id"] == tid]
+        nexts = [r for r in mine if r["kind"] == "next"]
+        blockers = [r for r in mine if r["kind"] == "blocker"]
+        if t["status"] == "active" and not nexts:
+            warnings.append(f"{tref} active but no open next step")
+        if t["status"] == "blocked" and not blockers:
+            warnings.append(f"{tref} blocked but no open blocker logged")
+        if t["status"] == "done" and mine:
+            refs = " ".join(fmt_id("log", r["id"]) for r in mine)
+            warnings.append(f"{tref} done but has open items: {refs}")
+        wss = []
+        for w in conn.execute(
+            "SELECT * FROM workspaces WHERE task_id = ? ORDER BY id", (tid,)
+        ):
+            live = workspace_status(w)
+            g = git_state(w)
+            wref = fmt_id("workspace", w["id"])
+            if live.startswith("MISSING") or live.startswith("now on"):
+                warnings.append(f"{wref} ({tref}) {live}")
+            if t["status"] == "done" and g and (g["dirty"] or g["ahead"]):
+                warnings.append(f"{wref} ({tref}) task done but {fmt_git(g)}")
+            wss.append({**rowdict(w, "workspace"), "live": live, "git": g})
+        task_data.append(
+            {
+                **rowdict(t, "task"),
+                "open_items": [rowdict(r, "log") for r in mine],
+                "blockers": [r["content"] for r in blockers],
+                "workspaces": wss,
+            }
+        )
+    if s["status"] == "open":
+        last = last_log or s["updated_at"]
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(last).replace(
+            tzinfo=timezone.utc
+        )
+        if age.days >= stale_days:
+            warnings.append(f"stale: no log for {age.days}d")
+    return {
+        **rowdict(s, "session"),
+        "here": sid in here_ids,
+        "task_counts": counts,
+        "open_items": len(open_rows),
+        "last_log_at": last_log,
+        "last_claude_session": claude[0] if claude else None,
+        "tasks": task_data,
+        "warnings": warnings,
+    }
+
+
+def fmt_status(d):
+    counts = ", ".join(f"{n} {st}" for st, n in sorted(d["task_counts"].items()))
+    ntasks = sum(d["task_counts"].values())
+    L = [
+        f"{d['ref']} [{d['status']}] {d['title']}{'  ← here' if d['here'] else ''}",
+        f"  updated {ago(d['updated_at'])} · {ntasks} task{'s' * (ntasks != 1)}"
+        + (f" ({counts})" if counts else "")
+        + f" · {d['open_items']} open · last log {ago(d['last_log_at'])}"
+        + (" · shared" if d["share_context"] else ""),
+    ]
+    c = d["last_claude_session"]
+    if c:
+        L.append(f"  Claude: {c['id']} ({c['where']}, {ago(c['last_at'])})")
+    for w in d["warnings"]:
+        L.append(f"  ! {w}")
+    for t in d["tasks"]:
+        line = f"  {t['ref']:<5} [{t['status']}] {t['title']} · updated {ago(t['updated_at'])}"
+        if t["open_items"]:
+            line += f" · {len(t['open_items'])} open"
+        L.append(line)
+        for b in t["blockers"]:
+            L.append(f"        blocker: {b}")
+        for w in t["workspaces"]:
+            g = fmt_git(w["git"])
+            L.append(
+                f"        {w['ref']:<4} {w['kind']} {w['path']}"
+                + (f" [{w['branch']}]" if w["branch"] else "")
+                + f" — {w['live']}"
+                + (f" · {g}" if g else "")
+            )
+    return "\n".join(L)
+
+
+def cmd_status(conn, args):
+    here_ids = {r["session_id"] for r in here_rows(conn, Path(os.getcwd()).resolve())}
+    if args.ref:
+        s, focus_task, _, _ = log_scope(conn, args.ref)
+        sessions = [(s, focus_task)]
+    else:
+        sql = "SELECT * FROM sessions"
+        if not args.all:
+            sql += " WHERE status IN ('open', 'paused')"
+        rows = conn.execute(sql + " ORDER BY updated_at DESC, id DESC").fetchall()
+        # current folder's sessions first, otherwise most recently touched
+        rows.sort(key=lambda r: r["id"] not in here_ids)
+        sessions = [(r, None) for r in rows]
+    data = [
+        session_status(conn, s, ft, args.stale_days, here_ids) for s, ft in sessions
+    ]
+    out(args, data, "\n\n".join(fmt_status(d) for d in data) or "(no open sessions)")
 
 
 # --- resume -----------------------------------------------------------------
@@ -1102,6 +1300,15 @@ def build_parser():
     x.add_argument("path", nargs="?")
     x.set_defaults(fn=cmd_here)
 
+    x = sub.add_parser("status", help="overview: open sessions, tasks, workspaces, warnings")
+    x.add_argument("ref", nargs="?", help="S<n> or T<n> (default: all open sessions)")
+    x.add_argument("--all", action="store_true", help="include done/archived sessions")
+    x.add_argument(
+        "--stale-days", type=int, default=7,
+        help="warn when an open session has no log for this long (default 7)",
+    )
+    x.set_defaults(fn=cmd_status)
+
     x = sub.add_parser("resume", help="context bundle for session or task")
     x.add_argument("ref", help="S<n> or T<n>")
     x.add_argument("--logs", type=int, default=30, help="recent log lines")
@@ -1191,6 +1398,7 @@ wl search QUERY [--session S<n>] [--limit N]   # FTS5; words ANDed; prefix*
 wl here [PATH]                           # sessions/tasks registered for cwd
 wl resume S<n>|T<n> [--logs N]           # markdown context bundle
 wl claude S<n>|T<n> [--last]             # Claude sessions + `claude --resume` cmd
+wl status [S<n>|T<n>] [--all] [--stale-days N] # overview + drift warnings
 ~~~
 
 ## Writing good log lines
@@ -1286,6 +1494,46 @@ CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
    Ask which task to continue if more than one is active.
 5. From here on, use this session/task for `/worklog:checkpoint` and for any
    logging the user asks for.
+```
+
+### Status
+
+Read-only overview, so it is model-invocable: Claude may run it for "what am I
+working on?" without being asked to use the worklog. Unlike resume it does not
+load the log into context; it shows state and what has drifted.
+
+```md tangle:~/.claude/plugins/worklog/skills/status/SKILL.md
+---
+name: status
+description: >-
+  Overview of worklog state: open sessions, task statuses, open item counts,
+  workspaces (live path/branch check, uncommitted/unpushed git state), last
+  Claude session, and warnings about drift. Use when the user asks what they are
+  working on, what is open/in progress/unpushed across sessions, or for the
+  state of a worklog session or task. Read-only.
+argument-hint: "[S<n> | T<n>] [--all]"
+---
+
+# Worklog status
+
+CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
+
+1. Run `wl status $ARGUMENTS` (no argument → all open/paused sessions; the
+   current folder's session is marked `← here` and listed first).
+2. Show it compactly:
+   * Warnings (`!` lines) first, grouped by session.
+   * Then per session: status, task counts, open items, last log/Claude
+     session; tasks with status and workspaces with their git state.
+   Keep the IDs; drop nothing that is a warning.
+3. For each warning, suggest the fix, do not apply it:
+   * `active but no open next step` → `/worklog:checkpoint`, or log a `next`.
+   * `done but has open items` → `wl log T<n> -k done -r L<n> …` or `wl resolve`.
+   * `blocked but no open blocker` → log the blocker, or `wl task set`.
+   * `MISSING` / `now on <branch>` / `task done but … uncommitted|unpushed` →
+     name the folder and the git action needed.
+   * `stale` → resume it (`/worklog:resume S<n>`) or `wl session set --status
+     paused|done`.
+4. Never write to the worklog here; that is checkpoint's job.
 ```
 
 ### Checkpoint
@@ -1488,6 +1736,63 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(r["last_claude_session"]["id"], "gone")
         self.assertEqual(r["recent_logs"][0]["claude_session"], "abc")
         self.assertTrue(r["recent_logs"][0]["cwd"])
+
+    def test_status_overview_and_warnings(self):
+        up = self.dir / "up.git"
+        repo = self.dir / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "--bare", str(up)], check=True)
+        g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+        subprocess.run([*g, "init", "-q", "-b", "main"], check=True)
+        subprocess.run([*g, "remote", "add", "origin", str(up)], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+        subprocess.run([*g, "push", "-q", "-u", "origin", "main"], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "ii"], check=True)
+        (repo / "new.txt").write_text("x")
+
+        self.seed()  # T1 active, T2 todo
+        self.run_cli("session", "new", "Other")
+        self.run_cli("ws", "add", "T1", str(repo))
+        self.run_cli("log", "T1", "-k", "next", "wire it")
+        self.run_cli("log", "T2", "-k", "next", "left over")
+        self.run_cli("task", "set", "T2", "--status", "done")
+        self.run_cli("task", "add", "S1", "Infra", "--status", "blocked")
+
+        with unittest.mock.patch("os.getcwd", return_value=str(repo)):
+            allopen = self.js("status")
+        self.assertEqual([(d["ref"], d["here"]) for d in allopen],
+                         [("S1", True), ("S2", False)])
+        s = allopen[0]
+        self.assertEqual(s["task_counts"], {"active": 1, "done": 1, "blocked": 1})
+        self.assertEqual(s["open_items"], 2)
+        self.assertEqual(
+            s["warnings"],
+            ["T2 done but has open items: L2", "T3 blocked but no open blocker logged"],
+        )
+        git = s["tasks"][0]["workspaces"][0]["git"]
+        self.assertEqual(
+            (git["dirty"], git["upstream"], git["ahead"], git["behind"]), (1, True, 1, 0)
+        )
+
+        self.run_cli("task", "set", "T1", "--status", "done")
+        self.run_cli("log", "T1", "-k", "done", "-r", "L1", "wired")
+        w = self.js("status", "T1")[0]
+        self.assertEqual([t["ref"] for t in w["tasks"]], ["T1"])
+        self.assertTrue(
+            any(x.startswith("W1 (T1) task done but 1 uncommitted · ↑1 unpushed")
+                for x in w["warnings"]), w["warnings"],
+        )
+        text = self.run_cli("status", "S1")
+        self.assertIn("! T3 blocked but no open blocker logged", text)
+
+        conn = wl.connect(self.db)
+        with conn:
+            conn.execute("UPDATE logs SET created_at = datetime('now', '-10 days')")
+        self.assertIn("stale: no log for 10d", self.js("status", "S1")[0]["warnings"])
+        self.run_cli("session", "set", "S1", "--status", "done")
+        self.run_cli("session", "set", "S2", "--status", "archived")
+        self.assertEqual(self.js("status"), [])
+        self.assertEqual(len(self.js("status", "--all")), 2)
 
     def test_migration_from_v1(self):
         conn = wl.sqlite3.connect(self.db)
