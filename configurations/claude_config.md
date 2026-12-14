@@ -52,11 +52,18 @@ it on every edit. Restart Claude Code after updating.
 
 ## Keybindings
 
-Scroll with `j`/`k` in the pane (transcript) view.
+Scroll with `j`/`k` in the pane (transcript) view. `alt+v` pastes an image in
+chat (`ctrl+v` is usually taken by the terminal).
 
 ```json tangle:~/.claude/keybindings.json
 {
+  "$schema": "https://www.schemastore.org/claude-code-keybindings.json",
+  "$docs": "https://code.claude.com/docs/en/keybindings",
   "bindings": [
+    {
+      "context": "Chat",
+      "bindings": { "alt+v": "chat:imagePaste" }
+    },
     {
       "context": "Pane",
       "bindings": { "j": "pane:scrollDown", "k": "pane:scrollUp" }
