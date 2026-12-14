@@ -21,6 +21,7 @@ tags: [ai, plugin, worklog, sqlite]
   - [Start](#start)
   - [Resume](#resume)
   - [Status](#status)
+  - [Finish](#finish)
   - [Checkpoint](#checkpoint)
 - [Tests](#tests)
 <!-- /TOC -->
@@ -78,6 +79,22 @@ log      L<n>  belongs to a session, optionally a task
   | `MISSING` / `now on <branch>` | workspace moved or switched |
   | `task done but … uncommitted/unpushed` | work not landed |
   | `stale: no log for Nd` | open session untouched for `--stale-days` (7) |
+* **finish** — `done` is guarded. `worklog finish S<n>|T<n>` (and
+  `task|session set --status done`) refuse while something would be lost:
+
+  | blocks (✗) | warns (!) |
+  |---|---|
+  | open `next`/`blocker` items in scope | branch has no upstream |
+  | session: tasks not `done` | HEAD not merged into origin's default branch |
+  | workspace: uncommitted files | workspace `MISSING` / switched branch |
+  | workspace: unpushed commits | |
+
+  `--dry-run` shows the checks; `--force` finishes anyway and writes the forced
+  blocks into the final `done` log line (topic `finish`). Open items that carry
+  over go elsewhere with `worklog move L<n> --to T<m>`; the source keeps a note.
+  A workspace shared by several tasks is checked for each of them, so another
+  task's uncommitted work also blocks; use `--force` and say why.
+  Not-merged is only a warning: spikes and branch-only work never merge.
 * **database** — global, not per-repo, since one session spans repos:
   `$WORKLOG_DB`, else `${XDG_DATA_HOME:-~/.local/share}/worklog/worklog.db`.
   Outside the plugin dir, so it survives reinstalls. `worklog path` prints it.
@@ -101,6 +118,7 @@ Bump `version` in the [plugin manifest](#plugin-manifest) on every change, then
 /worklog:resume [S<n>|T<n>|text] # load context into a fresh Claude session
 /worklog:checkpoint [T<n>]      # distil this conversation into log lines
 /worklog:status [S<n>|T<n>]     # overview + warnings (also model-invocable)
+/worklog:finish [S<n>|T<n>]     # settle open items, then mark done
 ```
 
 Outside Claude, run the CLI directly:
@@ -120,7 +138,7 @@ eval "$(worklog claude S1 --last)"   # reopen the last Claude session of S1
 ```json tangle:~/.claude/plugins/worklog/.claude-plugin/plugin.json
 {
   "name": "worklog",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Durable session/task/workspace/log memory (SQLite + FTS5) to resume work across Claude sessions and folders.",
   "author": {
     "name": "zero_ir",
@@ -513,7 +531,9 @@ def cmd_session_show(conn, args):
 
 def cmd_session_set(conn, args):
     sid = parse_id(args.id, "session")
-    get_session(conn, sid)
+    s = get_session(conn, sid)
+    if args.status == "done" and s["status"] != "done":
+        guard_done(conn, fmt_id("session", sid), args.force)
     sets, params = [], []
     for col in ("title", "status", "summary"):
         v = getattr(args, col)
@@ -573,7 +593,9 @@ def cmd_task_ls(conn, args):
 
 def cmd_task_set(conn, args):
     tid = parse_id(args.id, "task")
-    get_task(conn, tid)
+    t = get_task(conn, tid)
+    if args.status == "done" and t["status"] != "done":
+        guard_done(conn, fmt_id("task", tid), args.force)
     sets, params = [], []
     for col in ("title", "status", "summary"):
         v = getattr(args, col)
@@ -741,6 +763,50 @@ def cmd_log_rm(conn, args):
     if not cur.rowcount:
         raise UserError(f"no such log: {fmt_id('log', lid)}")
     out(args, {"deleted": fmt_id("log", lid)}, f"deleted {fmt_id('log', lid)}")
+
+
+def cmd_move(conn, args):
+    """Carry log lines (typically open items) to another task or session. The
+    source scope keeps a note pointing to where they went."""
+    kind, n = parse_ref(args.to)
+    if kind == "task":
+        sid, tid = get_task(conn, n)["session_id"], n
+    else:
+        get_session(conn, n)
+        sid, tid = n, None
+    target = fmt_id(kind, n)
+    ids = [parse_id(i, "log") for i in args.ids]
+    moved = []
+    with conn:
+        for lid in ids:
+            r = conn.execute("SELECT * FROM logs WHERE id = ?", (lid,)).fetchone()
+            if not r:
+                raise UserError(f"no such log: {fmt_id('log', lid)}")
+            if (r["session_id"], r["task_id"]) == (sid, tid):
+                continue
+            conn.execute(
+                "UPDATE logs SET session_id = ?, task_id = ? WHERE id = ?",
+                (sid, tid, lid),
+            )
+            # search_fts carries session_id for `search --session`; the update
+            # trigger only tracks topic/content.
+            conn.execute(
+                "UPDATE search_fts SET session_id = ? WHERE entity = 'log' AND ref_id = ?",
+                (sid, lid),
+            )
+            conn.execute(
+                """INSERT INTO logs(session_id, task_id, kind, topic, content,
+                                    claude_session, host, cwd)
+                   VALUES (?, ?, 'note', ?, ?, ?, ?, ?)""",
+                (r["session_id"], r["task_id"], r["topic"],
+                 f"Moved {fmt_id('log', lid)} [{r['kind']}] to {target}: {r['content']}",
+                 claude_session_id(), hostname(), os.getcwd()),
+            )
+            touch(conn, session_id=r["session_id"], task_id=r["task_id"])
+            moved.append(fmt_id("log", lid))
+        touch(conn, session_id=sid, task_id=tid)
+    out(args, {"moved": moved, "to": target},
+        f"moved {' '.join(moved)} → {target}" if moved else "(nothing to move)")
 
 
 def cmd_resolve(conn, args):
@@ -1026,6 +1092,153 @@ def cmd_status(conn, args):
     out(args, data, "\n\n".join(fmt_status(d) for d in data) or "(no open sessions)")
 
 
+# --- finish -----------------------------------------------------------------
+
+
+def default_branch(p):
+    """origin's default branch as 'origin/<name>', if known."""
+    head = git(p, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if head:
+        return head
+    for b in ("origin/main", "origin/master"):
+        if git(p, "rev-parse", "--verify", "-q", b):
+            return b
+    return None
+
+
+def finish_checks(conn, ref):
+    """What stands between S<n>/T<n> and `done`: (blocks, warnings).
+
+    Blocks: open next/blocker items, unfinished tasks (session only),
+    uncommitted or unpushed work in a workspace. Warnings: no upstream, not
+    merged into origin's default branch, workspace missing or switched.
+    """
+    kind, n = parse_ref(ref)
+    if kind == "task":
+        t = get_task(conn, n)
+        tasks = [t]
+        items = conn.execute(
+            """SELECT * FROM logs WHERE task_id = ? AND kind IN ('next', 'blocker')
+               AND resolved_at IS NULL ORDER BY id""",
+            (n,),
+        ).fetchall()
+    else:
+        get_session(conn, n)
+        tasks = conn.execute(
+            "SELECT * FROM tasks WHERE session_id = ? ORDER BY id", (n,)
+        ).fetchall()
+        items = conn.execute(
+            """SELECT * FROM logs WHERE session_id = ? AND kind IN ('next', 'blocker')
+               AND resolved_at IS NULL ORDER BY id""",
+            (n,),
+        ).fetchall()
+    blocks, warnings = [], []
+    for r in items:
+        blocks.append(f"{fmt_id('log', r['id'])} open {r['kind']}: {r['content']}")
+    if kind == "session":
+        for t in tasks:
+            if t["status"] != "done":
+                blocks.append(f"{fmt_id('task', t['id'])} still {t['status']}: {t['title']}")
+    seen = set()
+    for t in tasks:
+        for w in conn.execute(
+            "SELECT * FROM workspaces WHERE task_id = ? ORDER BY id", (t["id"],)
+        ):
+            if w["path"] in seen:
+                continue
+            seen.add(w["path"])
+            wref = fmt_id("workspace", w["id"])
+            live = workspace_status(w)
+            if live != "ok":
+                warnings.append(f"{wref} {w['path']}: {live}")
+            g = git_state(w)
+            if not g:
+                continue
+            if g["dirty"]:
+                blocks.append(f"{wref} {w['path']}: {g['dirty']} uncommitted file(s)")
+            if g["ahead"]:
+                blocks.append(f"{wref} {w['path']}: {g['ahead']} unpushed commit(s)")
+            if not g["upstream"]:
+                warnings.append(f"{wref} {w['path']}: branch has no upstream")
+            base = default_branch(Path(w["path"]))
+            if base and git(Path(w["path"]), "rev-parse", "--abbrev-ref", "HEAD") != base.split("/", 1)[1]:
+                merged = subprocess.run(
+                    ["git", "-C", w["path"], "merge-base", "--is-ancestor", "HEAD", base],
+                    capture_output=True,
+                ).returncode == 0
+                if not merged:
+                    warnings.append(f"{wref} {w['path']}: HEAD not merged into {base}")
+    return blocks, warnings
+
+
+def guard_done(conn, ref, force):
+    """Refuse to mark ref done while finish_checks blocks, unless forced."""
+    blocks, _ = finish_checks(conn, ref)
+    if blocks and not force:
+        raise UserError(
+            f"cannot mark {ref} done:\n"
+            + "\n".join(f"  ✗ {b}" for b in blocks)
+            + "\nfix these, use `worklog finish`, or pass --force"
+        )
+
+
+def cmd_finish(conn, args):
+    kind, n = parse_ref(args.ref)
+    ref = fmt_id(kind, n)
+    blocks, warnings = finish_checks(conn, ref)
+    ok = not blocks
+    data = {"ref": ref, "ok": ok, "blocks": blocks, "warnings": warnings,
+            "finished": False}
+    lines = [f"finish {ref}: " + ("ready" if ok else f"{len(blocks)} blocking")]
+    lines += [f"  ✗ {b}" for b in blocks] + [f"  ! {w}" for w in warnings]
+    if args.dry_run or (blocks and not args.force):
+        if blocks and not args.dry_run:
+            out(args, data, "\n".join(lines))
+            raise UserError("not finished: fix the ✗ items or pass --force")
+        out(args, data, "\n".join(lines))
+        return
+    content = args.summary or f"Finished {ref}"
+    if blocks:
+        content += " [forced past: " + "; ".join(blocks) + "]"
+    with conn:
+        if kind == "task":
+            task_ids = [n]
+            sid = get_task(conn, n)["session_id"]
+        else:
+            sid = n
+            task_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM tasks WHERE session_id = ? AND status != 'done'", (n,)
+            )]
+        cur = conn.execute(
+            """INSERT INTO logs(session_id, task_id, kind, topic, content,
+                                claude_session, host, cwd)
+               VALUES (?, ?, 'done', 'finish', ?, ?, ?, ?)""",
+            (sid, n if kind == "task" else None, content, claude_session_id(),
+             hostname(), os.getcwd()),
+        )
+        for tid in task_ids:
+            conn.execute(
+                "UPDATE tasks SET status = 'done', updated_at = datetime('now') WHERE id = ?",
+                (tid,),
+            )
+        if kind == "task" and args.summary:
+            conn.execute("UPDATE tasks SET summary = ? WHERE id = ?", (args.summary, n))
+        if kind == "session":
+            conn.execute(
+                "UPDATE sessions SET status = 'done', updated_at = datetime('now') WHERE id = ?",
+                (n,),
+            )
+        touch(conn, session_id=sid)
+    data.update(finished=True, log=fmt_id("log", cur.lastrowid),
+                tasks_done=[fmt_id("task", t) for t in task_ids])
+    lines.append(
+        f"{ref} done · {fmt_id('log', cur.lastrowid)}"
+        + (f" · tasks {' '.join(data['tasks_done'])} done" if kind == "session" and task_ids else "")
+        + (" · FORCED" if blocks else "")
+    )
+    out(args, data, "\n".join(lines))
+
+
 # --- resume -----------------------------------------------------------------
 
 
@@ -1218,6 +1431,7 @@ def build_parser():
     x.add_argument("--status", choices=SESSION_STATUS)
     x.add_argument("--summary")
     x.add_argument("--share", action=argparse.BooleanOptionalAction, default=None)
+    x.add_argument("--force", action="store_true", help="mark done despite finish checks")
     x.set_defaults(fn=cmd_session_set)
 
     # task
@@ -1240,6 +1454,7 @@ def build_parser():
     x.add_argument("--title")
     x.add_argument("--status", choices=TASK_STATUS)
     x.add_argument("--summary")
+    x.add_argument("--force", action="store_true", help="mark done despite finish checks")
     x.set_defaults(fn=cmd_task_set)
 
     # workspace
@@ -1308,6 +1523,18 @@ def build_parser():
         help="warn when an open session has no log for this long (default 7)",
     )
     x.set_defaults(fn=cmd_status)
+
+    x = sub.add_parser("finish", help="mark task/session done after checks")
+    x.add_argument("ref", help="S<n> or T<n>")
+    x.add_argument("--summary", help="outcome; logged as the final done line")
+    x.add_argument("--dry-run", action="store_true", help="only show the checks")
+    x.add_argument("--force", action="store_true", help="finish despite blocking checks")
+    x.set_defaults(fn=cmd_finish)
+
+    x = sub.add_parser("move", help="move log lines to another task/session")
+    x.add_argument("ids", nargs="+", metavar="L<n>")
+    x.add_argument("--to", required=True, metavar="T<n>|S<n>")
+    x.set_defaults(fn=cmd_move)
 
     x = sub.add_parser("resume", help="context bundle for session or task")
     x.add_argument("ref", help="S<n> or T<n>")
@@ -1386,10 +1613,10 @@ Add `--json` before the subcommand for machine-readable output.
 ~~~text
 wl session new TITLE [--share] [--summary S]
 wl session ls [--status S | --all]       wl session show S<n>
-wl session set S<n> [--title|--status|--summary|--share/--no-share]
+wl session set S<n> [--title|--status|--summary|--share/--no-share] [--force]
 wl task add S<n> TITLE [--status S] [--summary S]
 wl task ls [S<n>] [--status S | --all]
-wl task set T<n> [--title|--status|--summary]
+wl task set T<n> [--title|--status|--summary] [--force]
 wl ws add T<n> [PATH=cwd] [--note N]     wl ws ls T<n>     wl ws rm W<n>
 wl log S<n>|T<n> [-k KIND] [-t TOPIC] [-r L<n>[,L<n>]] CONTENT...
                                          # content may come on stdin; -r closes items
@@ -1399,6 +1626,8 @@ wl here [PATH]                           # sessions/tasks registered for cwd
 wl resume S<n>|T<n> [--logs N]           # markdown context bundle
 wl claude S<n>|T<n> [--last]             # Claude sessions + `claude --resume` cmd
 wl status [S<n>|T<n>] [--all] [--stale-days N] # overview + drift warnings
+wl finish S<n>|T<n> [--dry-run] [--force] [--summary S]  # guarded done
+wl move L<n>... --to T<n>|S<n>           # carry items to another task/session
 ~~~
 
 ## Writing good log lines
@@ -1536,6 +1765,48 @@ CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
 4. Never write to the worklog here; that is checkpoint's job.
 ```
 
+### Finish
+
+Manual only: it changes state and needs judgment about what happens to open
+items. The checks themselves live in the CLI (`finish`, and `set --status done`),
+so they hold whoever calls them.
+
+```md tangle:~/.claude/plugins/worklog/skills/finish/SKILL.md
+---
+name: finish
+description: >-
+  Close a worklog task or session: final checkpoint, check for open items,
+  unfinished tasks and unlanded git work, settle each, then mark done with an
+  outcome. MANUAL TRIGGER ONLY.
+disable-model-invocation: true
+argument-hint: "[S<n> | T<n>]"
+---
+
+# Finish a worklog task or session
+
+CLI: `python3 "${CLAUDE_SKILL_DIR}/../../bin/worklog"` — written `wl` below.
+
+1. Target: `$ARGUMENTS`, else the session/task from an earlier start/resume in
+   this conversation, else `wl here`. Still unclear → ask.
+2. Save the conversation first: follow `/worklog:checkpoint` for the target
+   (distil decisions/outcomes, close handled items with `-k done -r L<n>`).
+3. `wl finish <ref> --dry-run`. `✗` lines block, `!` lines only warn.
+4. Settle each `✗` with the user, one question for all of them:
+   * open item finished → `wl log T<n> -k done -r L<n> "<outcome>"`.
+   * open item dropped → `wl resolve L<n>`.
+   * open item carries over → `wl move L<n>... --to T<m>|S<m>` (create the
+     target with `wl task add` / `wl session new` if needed).
+   * task still open (session finish) → finish it (`wl finish T<n>`), or move
+     its items and finish it.
+   * uncommitted / unpushed → name the folder and the git step (commit, push,
+     PR). Do not run git unless the user asks.
+   Mention `!` warnings (no upstream, not merged, missing) but do not block.
+5. Re-run `wl finish <ref> --dry-run` until it says `ready`.
+6. `wl finish <ref> --summary "<one-line outcome>"`. Use `--force` only when the
+   user explicitly accepts the remaining `✗` items; it records them in the log.
+7. Report: what was resolved/moved, final log ID, and what is now done.
+```
+
 ### Checkpoint
 
 ```md tangle:~/.claude/plugins/worklog/skills/checkpoint/SKILL.md
@@ -1638,7 +1909,7 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(self.run_cli("task", "add", "s1", "Docs"), "T3")
         sessions = self.js("session", "ls")
         self.assertEqual([s["ref"] for s in sessions], ["S1"])
-        self.run_cli("session", "set", "S1", "--status", "done")
+        self.run_cli("session", "set", "S1", "--status", "done", "--force")
         self.assertEqual(self.js("session", "ls"), [])
         self.assertEqual(len(self.js("session", "ls", "--all")), 1)
 
@@ -1686,7 +1957,7 @@ class WorklogTest(unittest.TestCase):
         self.run_cli("log", "T1", "-k", "next", "a")
         self.run_cli("log", "T2", "-k", "next", "b")
         self.run_cli("resolve", "L1")
-        self.run_cli("task", "set", "T2", "--status", "done")
+        self.run_cli("task", "set", "T2", "--status", "done", "--force")
         self.assertEqual(self.js("resume", "S1")["open_items"], [])
 
     def test_log_resolves_links_items(self):
@@ -1755,7 +2026,7 @@ class WorklogTest(unittest.TestCase):
         self.run_cli("ws", "add", "T1", str(repo))
         self.run_cli("log", "T1", "-k", "next", "wire it")
         self.run_cli("log", "T2", "-k", "next", "left over")
-        self.run_cli("task", "set", "T2", "--status", "done")
+        self.run_cli("task", "set", "T2", "--status", "done", "--force")
         self.run_cli("task", "add", "S1", "Infra", "--status", "blocked")
 
         with unittest.mock.patch("os.getcwd", return_value=str(repo)):
@@ -1774,7 +2045,7 @@ class WorklogTest(unittest.TestCase):
             (git["dirty"], git["upstream"], git["ahead"], git["behind"]), (1, True, 1, 0)
         )
 
-        self.run_cli("task", "set", "T1", "--status", "done")
+        self.run_cli("task", "set", "T1", "--status", "done", "--force")
         self.run_cli("log", "T1", "-k", "done", "-r", "L1", "wired")
         w = self.js("status", "T1")[0]
         self.assertEqual([t["ref"] for t in w["tasks"]], ["T1"])
@@ -1789,10 +2060,79 @@ class WorklogTest(unittest.TestCase):
         with conn:
             conn.execute("UPDATE logs SET created_at = datetime('now', '-10 days')")
         self.assertIn("stale: no log for 10d", self.js("status", "S1")[0]["warnings"])
-        self.run_cli("session", "set", "S1", "--status", "done")
+        self.run_cli("session", "set", "S1", "--status", "done", "--force")
         self.run_cli("session", "set", "S2", "--status", "archived")
         self.assertEqual(self.js("status"), [])
         self.assertEqual(len(self.js("status", "--all")), 2)
+
+    def test_finish_guards_and_force(self):
+        up = self.dir / "up.git"
+        repo = self.dir / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(up)], check=True)
+        g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+        subprocess.run([*g, "init", "-q", "-b", "main"], check=True)
+        subprocess.run([*g, "remote", "add", "origin", str(up)], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+        subprocess.run([*g, "push", "-q", "-u", "origin", "main"], check=True)
+        subprocess.run([*g, "checkout", "-q", "-b", "feat"], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "f"], check=True)
+        (repo / "wip.txt").write_text("x")
+
+        self.seed()  # T1 active, T2 todo
+        self.run_cli("ws", "add", "T1", str(repo))
+        self.run_cli("log", "T1", "-k", "next", "ship it")
+
+        dry = self.js("finish", "T1", "--dry-run")
+        self.assertFalse(dry["ok"])
+        self.assertEqual(
+            [b.split(":")[0] for b in dry["blocks"]],
+            ["L1 open next", f"W1 {repo.resolve()}"],
+        )
+        self.assertIn(f"W1 {repo.resolve()}: branch has no upstream", dry["warnings"])
+        self.assertIn(f"W1 {repo.resolve()}: HEAD not merged into origin/main",
+                      dry["warnings"])
+        # set --status done and finish both refuse; nothing changes
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(
+                wl.main(["--db", self.db, "task", "set", "T1", "--status", "done"]), 1
+            )
+        self.assertIn("✗ L1 open next: ship it", err.getvalue())
+        self.assertEqual(self.run_cli("finish", "T1", ok=False).splitlines()[0],
+                         "finish T1: 2 blocking")
+        self.assertEqual(self.js("task", "ls", "S1")[-1]["status"], "active")
+
+        # clear the blocks → finish succeeds, logs the outcome
+        (repo / "wip.txt").unlink()
+        self.run_cli("log", "T1", "-k", "done", "-r", "L1", "shipped")
+        r = self.js("finish", "T1", "--summary", "Backend on OIDC")
+        self.assertTrue(r["finished"])
+        self.assertEqual(r["log"], "L3")
+        t1 = [t for t in self.js("task", "ls", "S1", "--all") if t["ref"] == "T1"][0]
+        self.assertEqual((t1["status"], t1["summary"]), ("done", "Backend on OIDC"))
+
+        # session: T2 still todo blocks; --force finishes and records why
+        blocks = self.js("finish", "S1", "--dry-run")["blocks"]
+        self.assertEqual(blocks, ["T2 still todo: Frontend"])
+        r = self.js("finish", "S1", "--force", "--summary", "Partial")
+        self.assertEqual(r["tasks_done"], ["T2"])
+        last = self.js("resume", "S1")["recent_logs"][-1]
+        self.assertEqual(last["content"], "Partial [forced past: T2 still todo: Frontend]")
+        self.assertEqual(self.js("session", "ls"), [])
+
+    def test_move_carries_open_items(self):
+        self.seed()
+        self.run_cli("session", "new", "Next sprint")
+        self.run_cli("task", "add", "S2", "Leftovers")  # T3
+        self.run_cli("log", "T1", "-k", "next", "-t", "api", "refresh tokens")
+        self.assertEqual(self.run_cli("move", "L1", "--to", "T3"), "moved L1 → T3")
+        self.assertEqual([l["ref"] for l in self.js("resume", "T3")["open_items"]], ["L1"])
+        self.assertEqual(self.js("resume", "S1")["open_items"], [])
+        note = self.js("resume", "T1")["recent_logs"][-1]
+        self.assertEqual(note["content"], "Moved L1 [next] to T3: refresh tokens")
+        self.assertEqual(self.js("search", "refresh", "--session", "S2")[0]["ref"], "L1")
+        # T1 can now finish
+        self.assertTrue(self.js("finish", "T1", "--dry-run")["ok"])
 
     def test_migration_from_v1(self):
         conn = wl.sqlite3.connect(self.db)

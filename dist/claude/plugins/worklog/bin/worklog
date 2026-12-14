@@ -367,7 +367,9 @@ def cmd_session_show(conn, args):
 
 def cmd_session_set(conn, args):
     sid = parse_id(args.id, "session")
-    get_session(conn, sid)
+    s = get_session(conn, sid)
+    if args.status == "done" and s["status"] != "done":
+        guard_done(conn, fmt_id("session", sid), args.force)
     sets, params = [], []
     for col in ("title", "status", "summary"):
         v = getattr(args, col)
@@ -427,7 +429,9 @@ def cmd_task_ls(conn, args):
 
 def cmd_task_set(conn, args):
     tid = parse_id(args.id, "task")
-    get_task(conn, tid)
+    t = get_task(conn, tid)
+    if args.status == "done" and t["status"] != "done":
+        guard_done(conn, fmt_id("task", tid), args.force)
     sets, params = [], []
     for col in ("title", "status", "summary"):
         v = getattr(args, col)
@@ -595,6 +599,50 @@ def cmd_log_rm(conn, args):
     if not cur.rowcount:
         raise UserError(f"no such log: {fmt_id('log', lid)}")
     out(args, {"deleted": fmt_id("log", lid)}, f"deleted {fmt_id('log', lid)}")
+
+
+def cmd_move(conn, args):
+    """Carry log lines (typically open items) to another task or session. The
+    source scope keeps a note pointing to where they went."""
+    kind, n = parse_ref(args.to)
+    if kind == "task":
+        sid, tid = get_task(conn, n)["session_id"], n
+    else:
+        get_session(conn, n)
+        sid, tid = n, None
+    target = fmt_id(kind, n)
+    ids = [parse_id(i, "log") for i in args.ids]
+    moved = []
+    with conn:
+        for lid in ids:
+            r = conn.execute("SELECT * FROM logs WHERE id = ?", (lid,)).fetchone()
+            if not r:
+                raise UserError(f"no such log: {fmt_id('log', lid)}")
+            if (r["session_id"], r["task_id"]) == (sid, tid):
+                continue
+            conn.execute(
+                "UPDATE logs SET session_id = ?, task_id = ? WHERE id = ?",
+                (sid, tid, lid),
+            )
+            # search_fts carries session_id for `search --session`; the update
+            # trigger only tracks topic/content.
+            conn.execute(
+                "UPDATE search_fts SET session_id = ? WHERE entity = 'log' AND ref_id = ?",
+                (sid, lid),
+            )
+            conn.execute(
+                """INSERT INTO logs(session_id, task_id, kind, topic, content,
+                                    claude_session, host, cwd)
+                   VALUES (?, ?, 'note', ?, ?, ?, ?, ?)""",
+                (r["session_id"], r["task_id"], r["topic"],
+                 f"Moved {fmt_id('log', lid)} [{r['kind']}] to {target}: {r['content']}",
+                 claude_session_id(), hostname(), os.getcwd()),
+            )
+            touch(conn, session_id=r["session_id"], task_id=r["task_id"])
+            moved.append(fmt_id("log", lid))
+        touch(conn, session_id=sid, task_id=tid)
+    out(args, {"moved": moved, "to": target},
+        f"moved {' '.join(moved)} → {target}" if moved else "(nothing to move)")
 
 
 def cmd_resolve(conn, args):
@@ -880,6 +928,153 @@ def cmd_status(conn, args):
     out(args, data, "\n\n".join(fmt_status(d) for d in data) or "(no open sessions)")
 
 
+# --- finish -----------------------------------------------------------------
+
+
+def default_branch(p):
+    """origin's default branch as 'origin/<name>', if known."""
+    head = git(p, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if head:
+        return head
+    for b in ("origin/main", "origin/master"):
+        if git(p, "rev-parse", "--verify", "-q", b):
+            return b
+    return None
+
+
+def finish_checks(conn, ref):
+    """What stands between S<n>/T<n> and `done`: (blocks, warnings).
+
+    Blocks: open next/blocker items, unfinished tasks (session only),
+    uncommitted or unpushed work in a workspace. Warnings: no upstream, not
+    merged into origin's default branch, workspace missing or switched.
+    """
+    kind, n = parse_ref(ref)
+    if kind == "task":
+        t = get_task(conn, n)
+        tasks = [t]
+        items = conn.execute(
+            """SELECT * FROM logs WHERE task_id = ? AND kind IN ('next', 'blocker')
+               AND resolved_at IS NULL ORDER BY id""",
+            (n,),
+        ).fetchall()
+    else:
+        get_session(conn, n)
+        tasks = conn.execute(
+            "SELECT * FROM tasks WHERE session_id = ? ORDER BY id", (n,)
+        ).fetchall()
+        items = conn.execute(
+            """SELECT * FROM logs WHERE session_id = ? AND kind IN ('next', 'blocker')
+               AND resolved_at IS NULL ORDER BY id""",
+            (n,),
+        ).fetchall()
+    blocks, warnings = [], []
+    for r in items:
+        blocks.append(f"{fmt_id('log', r['id'])} open {r['kind']}: {r['content']}")
+    if kind == "session":
+        for t in tasks:
+            if t["status"] != "done":
+                blocks.append(f"{fmt_id('task', t['id'])} still {t['status']}: {t['title']}")
+    seen = set()
+    for t in tasks:
+        for w in conn.execute(
+            "SELECT * FROM workspaces WHERE task_id = ? ORDER BY id", (t["id"],)
+        ):
+            if w["path"] in seen:
+                continue
+            seen.add(w["path"])
+            wref = fmt_id("workspace", w["id"])
+            live = workspace_status(w)
+            if live != "ok":
+                warnings.append(f"{wref} {w['path']}: {live}")
+            g = git_state(w)
+            if not g:
+                continue
+            if g["dirty"]:
+                blocks.append(f"{wref} {w['path']}: {g['dirty']} uncommitted file(s)")
+            if g["ahead"]:
+                blocks.append(f"{wref} {w['path']}: {g['ahead']} unpushed commit(s)")
+            if not g["upstream"]:
+                warnings.append(f"{wref} {w['path']}: branch has no upstream")
+            base = default_branch(Path(w["path"]))
+            if base and git(Path(w["path"]), "rev-parse", "--abbrev-ref", "HEAD") != base.split("/", 1)[1]:
+                merged = subprocess.run(
+                    ["git", "-C", w["path"], "merge-base", "--is-ancestor", "HEAD", base],
+                    capture_output=True,
+                ).returncode == 0
+                if not merged:
+                    warnings.append(f"{wref} {w['path']}: HEAD not merged into {base}")
+    return blocks, warnings
+
+
+def guard_done(conn, ref, force):
+    """Refuse to mark ref done while finish_checks blocks, unless forced."""
+    blocks, _ = finish_checks(conn, ref)
+    if blocks and not force:
+        raise UserError(
+            f"cannot mark {ref} done:\n"
+            + "\n".join(f"  ✗ {b}" for b in blocks)
+            + "\nfix these, use `worklog finish`, or pass --force"
+        )
+
+
+def cmd_finish(conn, args):
+    kind, n = parse_ref(args.ref)
+    ref = fmt_id(kind, n)
+    blocks, warnings = finish_checks(conn, ref)
+    ok = not blocks
+    data = {"ref": ref, "ok": ok, "blocks": blocks, "warnings": warnings,
+            "finished": False}
+    lines = [f"finish {ref}: " + ("ready" if ok else f"{len(blocks)} blocking")]
+    lines += [f"  ✗ {b}" for b in blocks] + [f"  ! {w}" for w in warnings]
+    if args.dry_run or (blocks and not args.force):
+        if blocks and not args.dry_run:
+            out(args, data, "\n".join(lines))
+            raise UserError("not finished: fix the ✗ items or pass --force")
+        out(args, data, "\n".join(lines))
+        return
+    content = args.summary or f"Finished {ref}"
+    if blocks:
+        content += " [forced past: " + "; ".join(blocks) + "]"
+    with conn:
+        if kind == "task":
+            task_ids = [n]
+            sid = get_task(conn, n)["session_id"]
+        else:
+            sid = n
+            task_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM tasks WHERE session_id = ? AND status != 'done'", (n,)
+            )]
+        cur = conn.execute(
+            """INSERT INTO logs(session_id, task_id, kind, topic, content,
+                                claude_session, host, cwd)
+               VALUES (?, ?, 'done', 'finish', ?, ?, ?, ?)""",
+            (sid, n if kind == "task" else None, content, claude_session_id(),
+             hostname(), os.getcwd()),
+        )
+        for tid in task_ids:
+            conn.execute(
+                "UPDATE tasks SET status = 'done', updated_at = datetime('now') WHERE id = ?",
+                (tid,),
+            )
+        if kind == "task" and args.summary:
+            conn.execute("UPDATE tasks SET summary = ? WHERE id = ?", (args.summary, n))
+        if kind == "session":
+            conn.execute(
+                "UPDATE sessions SET status = 'done', updated_at = datetime('now') WHERE id = ?",
+                (n,),
+            )
+        touch(conn, session_id=sid)
+    data.update(finished=True, log=fmt_id("log", cur.lastrowid),
+                tasks_done=[fmt_id("task", t) for t in task_ids])
+    lines.append(
+        f"{ref} done · {fmt_id('log', cur.lastrowid)}"
+        + (f" · tasks {' '.join(data['tasks_done'])} done" if kind == "session" and task_ids else "")
+        + (" · FORCED" if blocks else "")
+    )
+    out(args, data, "\n".join(lines))
+
+
 # --- resume -----------------------------------------------------------------
 
 
@@ -1072,6 +1267,7 @@ def build_parser():
     x.add_argument("--status", choices=SESSION_STATUS)
     x.add_argument("--summary")
     x.add_argument("--share", action=argparse.BooleanOptionalAction, default=None)
+    x.add_argument("--force", action="store_true", help="mark done despite finish checks")
     x.set_defaults(fn=cmd_session_set)
 
     # task
@@ -1094,6 +1290,7 @@ def build_parser():
     x.add_argument("--title")
     x.add_argument("--status", choices=TASK_STATUS)
     x.add_argument("--summary")
+    x.add_argument("--force", action="store_true", help="mark done despite finish checks")
     x.set_defaults(fn=cmd_task_set)
 
     # workspace
@@ -1162,6 +1359,18 @@ def build_parser():
         help="warn when an open session has no log for this long (default 7)",
     )
     x.set_defaults(fn=cmd_status)
+
+    x = sub.add_parser("finish", help="mark task/session done after checks")
+    x.add_argument("ref", help="S<n> or T<n>")
+    x.add_argument("--summary", help="outcome; logged as the final done line")
+    x.add_argument("--dry-run", action="store_true", help="only show the checks")
+    x.add_argument("--force", action="store_true", help="finish despite blocking checks")
+    x.set_defaults(fn=cmd_finish)
+
+    x = sub.add_parser("move", help="move log lines to another task/session")
+    x.add_argument("ids", nargs="+", metavar="L<n>")
+    x.add_argument("--to", required=True, metavar="T<n>|S<n>")
+    x.set_defaults(fn=cmd_move)
 
     x = sub.add_parser("resume", help="context bundle for session or task")
     x.add_argument("ref", help="S<n> or T<n>")

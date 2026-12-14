@@ -48,7 +48,7 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(self.run_cli("task", "add", "s1", "Docs"), "T3")
         sessions = self.js("session", "ls")
         self.assertEqual([s["ref"] for s in sessions], ["S1"])
-        self.run_cli("session", "set", "S1", "--status", "done")
+        self.run_cli("session", "set", "S1", "--status", "done", "--force")
         self.assertEqual(self.js("session", "ls"), [])
         self.assertEqual(len(self.js("session", "ls", "--all")), 1)
 
@@ -96,7 +96,7 @@ class WorklogTest(unittest.TestCase):
         self.run_cli("log", "T1", "-k", "next", "a")
         self.run_cli("log", "T2", "-k", "next", "b")
         self.run_cli("resolve", "L1")
-        self.run_cli("task", "set", "T2", "--status", "done")
+        self.run_cli("task", "set", "T2", "--status", "done", "--force")
         self.assertEqual(self.js("resume", "S1")["open_items"], [])
 
     def test_log_resolves_links_items(self):
@@ -165,7 +165,7 @@ class WorklogTest(unittest.TestCase):
         self.run_cli("ws", "add", "T1", str(repo))
         self.run_cli("log", "T1", "-k", "next", "wire it")
         self.run_cli("log", "T2", "-k", "next", "left over")
-        self.run_cli("task", "set", "T2", "--status", "done")
+        self.run_cli("task", "set", "T2", "--status", "done", "--force")
         self.run_cli("task", "add", "S1", "Infra", "--status", "blocked")
 
         with unittest.mock.patch("os.getcwd", return_value=str(repo)):
@@ -184,7 +184,7 @@ class WorklogTest(unittest.TestCase):
             (git["dirty"], git["upstream"], git["ahead"], git["behind"]), (1, True, 1, 0)
         )
 
-        self.run_cli("task", "set", "T1", "--status", "done")
+        self.run_cli("task", "set", "T1", "--status", "done", "--force")
         self.run_cli("log", "T1", "-k", "done", "-r", "L1", "wired")
         w = self.js("status", "T1")[0]
         self.assertEqual([t["ref"] for t in w["tasks"]], ["T1"])
@@ -199,10 +199,79 @@ class WorklogTest(unittest.TestCase):
         with conn:
             conn.execute("UPDATE logs SET created_at = datetime('now', '-10 days')")
         self.assertIn("stale: no log for 10d", self.js("status", "S1")[0]["warnings"])
-        self.run_cli("session", "set", "S1", "--status", "done")
+        self.run_cli("session", "set", "S1", "--status", "done", "--force")
         self.run_cli("session", "set", "S2", "--status", "archived")
         self.assertEqual(self.js("status"), [])
         self.assertEqual(len(self.js("status", "--all")), 2)
+
+    def test_finish_guards_and_force(self):
+        up = self.dir / "up.git"
+        repo = self.dir / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(up)], check=True)
+        g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+        subprocess.run([*g, "init", "-q", "-b", "main"], check=True)
+        subprocess.run([*g, "remote", "add", "origin", str(up)], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+        subprocess.run([*g, "push", "-q", "-u", "origin", "main"], check=True)
+        subprocess.run([*g, "checkout", "-q", "-b", "feat"], check=True)
+        subprocess.run([*g, "commit", "-q", "--allow-empty", "-m", "f"], check=True)
+        (repo / "wip.txt").write_text("x")
+
+        self.seed()  # T1 active, T2 todo
+        self.run_cli("ws", "add", "T1", str(repo))
+        self.run_cli("log", "T1", "-k", "next", "ship it")
+
+        dry = self.js("finish", "T1", "--dry-run")
+        self.assertFalse(dry["ok"])
+        self.assertEqual(
+            [b.split(":")[0] for b in dry["blocks"]],
+            ["L1 open next", f"W1 {repo.resolve()}"],
+        )
+        self.assertIn(f"W1 {repo.resolve()}: branch has no upstream", dry["warnings"])
+        self.assertIn(f"W1 {repo.resolve()}: HEAD not merged into origin/main",
+                      dry["warnings"])
+        # set --status done and finish both refuse; nothing changes
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(
+                wl.main(["--db", self.db, "task", "set", "T1", "--status", "done"]), 1
+            )
+        self.assertIn("✗ L1 open next: ship it", err.getvalue())
+        self.assertEqual(self.run_cli("finish", "T1", ok=False).splitlines()[0],
+                         "finish T1: 2 blocking")
+        self.assertEqual(self.js("task", "ls", "S1")[-1]["status"], "active")
+
+        # clear the blocks → finish succeeds, logs the outcome
+        (repo / "wip.txt").unlink()
+        self.run_cli("log", "T1", "-k", "done", "-r", "L1", "shipped")
+        r = self.js("finish", "T1", "--summary", "Backend on OIDC")
+        self.assertTrue(r["finished"])
+        self.assertEqual(r["log"], "L3")
+        t1 = [t for t in self.js("task", "ls", "S1", "--all") if t["ref"] == "T1"][0]
+        self.assertEqual((t1["status"], t1["summary"]), ("done", "Backend on OIDC"))
+
+        # session: T2 still todo blocks; --force finishes and records why
+        blocks = self.js("finish", "S1", "--dry-run")["blocks"]
+        self.assertEqual(blocks, ["T2 still todo: Frontend"])
+        r = self.js("finish", "S1", "--force", "--summary", "Partial")
+        self.assertEqual(r["tasks_done"], ["T2"])
+        last = self.js("resume", "S1")["recent_logs"][-1]
+        self.assertEqual(last["content"], "Partial [forced past: T2 still todo: Frontend]")
+        self.assertEqual(self.js("session", "ls"), [])
+
+    def test_move_carries_open_items(self):
+        self.seed()
+        self.run_cli("session", "new", "Next sprint")
+        self.run_cli("task", "add", "S2", "Leftovers")  # T3
+        self.run_cli("log", "T1", "-k", "next", "-t", "api", "refresh tokens")
+        self.assertEqual(self.run_cli("move", "L1", "--to", "T3"), "moved L1 → T3")
+        self.assertEqual([l["ref"] for l in self.js("resume", "T3")["open_items"]], ["L1"])
+        self.assertEqual(self.js("resume", "S1")["open_items"], [])
+        note = self.js("resume", "T1")["recent_logs"][-1]
+        self.assertEqual(note["content"], "Moved L1 [next] to T3: refresh tokens")
+        self.assertEqual(self.js("search", "refresh", "--session", "S2")[0]["ref"], "L1")
+        # T1 can now finish
+        self.assertTrue(self.js("finish", "T1", "--dry-run")["ok"])
 
     def test_migration_from_v1(self):
         conn = wl.sqlite3.connect(self.db)

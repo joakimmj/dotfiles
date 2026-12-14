@@ -30,10 +30,10 @@ Add `--json` before the subcommand for machine-readable output.
 ~~~text
 wl session new TITLE [--share] [--summary S]
 wl session ls [--status S | --all]       wl session show S<n>
-wl session set S<n> [--title|--status|--summary|--share/--no-share]
+wl session set S<n> [--title|--status|--summary|--share/--no-share] [--force]
 wl task add S<n> TITLE [--status S] [--summary S]
 wl task ls [S<n>] [--status S | --all]
-wl task set T<n> [--title|--status|--summary]
+wl task set T<n> [--title|--status|--summary] [--force]
 wl ws add T<n> [PATH=cwd] [--note N]     wl ws ls T<n>     wl ws rm W<n>
 wl log S<n>|T<n> [-k KIND] [-t TOPIC] [-r L<n>[,L<n>]] CONTENT...
                                          # content may come on stdin; -r closes items
@@ -43,6 +43,8 @@ wl here [PATH]                           # sessions/tasks registered for cwd
 wl resume S<n>|T<n> [--logs N]           # markdown context bundle
 wl claude S<n>|T<n> [--last]             # Claude sessions + `claude --resume` cmd
 wl status [S<n>|T<n>] [--all] [--stale-days N] # overview + drift warnings
+wl finish S<n>|T<n> [--dry-run] [--force] [--summary S]  # guarded done
+wl move L<n>... --to T<n>|S<n>           # carry items to another task/session
 ~~~
 
 ## Writing good log lines
