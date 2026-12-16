@@ -72,6 +72,8 @@ Window titles
 ``` tangle:~/.config/tmux/tmux.conf
 setw -g window-status-style "fg=#8FA7A3,bg=#2E3434"
 setw -g window-status-format "#{?window_bell_flag, [!],#{?window_activity_flag, [#],}} #I:#W "
+setw -g window-status-activity-style "fg=#8FA7A3,bg=#2E3434"
+setw -g window-status-bell-style "fg=#2E3434,bg=#CD8980"
 setw -g window-status-current-style "fg=#2E3434,bg=#E3A36F"
 setw -g window-status-current-format "#{?window_zoomed_flag, [#{window_panes}],} #I:#W "
 ```
