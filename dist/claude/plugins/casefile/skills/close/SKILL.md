@@ -33,8 +33,10 @@ IDs yourself.
      the target with `casefile task add` / `casefile case new` if needed).
    * task still open → close it (`casefile close T<n>`), or move its items and
      close it.
-   * task claimed by another session → that session should close or release
-     it; `--force` only if the user confirms that session is gone.
+   * task claimed by another session → say when it was claimed, when the holder
+     was last active and whether `casefile claude T<n>` shows an earlier session
+     of this case, and ask whether to take it over. Yes → `casefile task claim
+     T<n> --force`, then continue. No → that session should close or release it.
    * uncommitted / unpushed → name the folder and the git step (commit, push,
      PR). Do not run git unless the user asks.
    `HEAD not merged` (`!`) does not block, but a closed case is hidden from

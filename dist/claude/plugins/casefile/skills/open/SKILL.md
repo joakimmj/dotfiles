@@ -31,9 +31,11 @@ IDs yourself.
 4. If the output says `unclaimed: no Claude Code session id`, mention it; the
    task can be claimed later from a Claude Code session with
    `casefile task claim T<n>`.
-5. If the user has a plan, store it on the case:
+5. Only if the user gave or approved a plan, store it on the case:
    `casefile plan set C<n> <<'EOF'` … `EOF` (task plans only once there are
-   several tasks).
+   several tasks). Never write one that repeats the tasks, or a spec or other
+   document in the repo: it goes stale. Point to the document with `--ref` or
+   the case summary instead.
 6. If the conversation already holds decisions or next steps, log them
    (`casefile log T<n> -k decision|next ...`).
 7. Report the `case new` output line, and mention `/casefile:checkpoint` to save

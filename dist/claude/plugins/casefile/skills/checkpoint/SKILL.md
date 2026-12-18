@@ -46,6 +46,12 @@ IDs yourself.
    * The case plan was really T1's → offer `casefile plan show C1 | casefile
      plan set T1 --note "moved from C1"` plus a new overall plan on C1 (or
      `casefile plan clear C1`). Ask first.
+   * A change is refused because another session holds the claim → write
+     everything else first, then ask once whether to take the task over: name
+     it, the claim age and when the holder was last active (`casefile claude
+     T<n>` shows whether it is an earlier session of this case). Yes →
+     `casefile task claim T<n> --force`, then redo what was refused. Never
+     force unasked.
 7. `casefile ws add T<n> <path>` for folders/repos/worktrees worked in that are
    not yet registered.
 8. Plan changed in this conversation → `casefile plan set C<n>|T<n> --note

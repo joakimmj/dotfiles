@@ -103,7 +103,8 @@ A task claimed by another Claude Code session is that session's work. You may
 add to it — `casefile log T<n> …` (stderr notes the holder), move items onto
 it — but changing it (`task set`, release, resolving or moving off its items,
 its plan, removing its workspace or log lines) is refused. Pass `--force` only
-when the user confirms; it is logged on the task.
+when the user confirms; it is logged on the task. This conversation's own claims
+follow it automatically when it moves to the background.
 
 ## Background sessions
 

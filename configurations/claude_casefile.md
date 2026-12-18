@@ -187,6 +187,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -717,9 +718,9 @@ A claim says which Claude Code session works on a task.
 The caller is always `$CLAUDE_CODE_SESSION_ID`, set by Claude Code and never
 typed, so an agent cannot pass the wrong id by mistake. No id means a person at
 a terminal, or their script: the owner, whom claims do not restrict. `task
-claim` and `task ls --mine` need an id and refuse without one. A new Claude Code
-session has a new id, so resuming your own task means `task claim --force` after
-checking the holder.
+claim` and `task ls --mine` need an id and refuse without one. A new
+conversation has a new session id, so resuming your own task there means `task
+claim --force` after checking the holder.
 
 ```python tangle:~/.claude/plugins/casefile/bin/casefile
 def claude_session_id():
@@ -760,6 +761,17 @@ Claims are an agreement between cooperating sessions, not security: anyone can
 set the variable.
 
 ```python tangle:~/.claude/plugins/casefile/bin/casefile
+def holder_activity(t):
+    """' (holder last active 25m ago)' from the holder's transcript, or ''. A
+    moved conversation is active under its current id, not the one claiming."""
+    now = current_id(t["claimed_by"])
+    parts = [f"continued in {now}"] if now != t["claimed_by"] else []
+    if transcript := find_transcript(now):
+        then = datetime.fromtimestamp(transcript.stat().st_mtime, timezone.utc)
+        parts.append(f"last active {ago(then.strftime('%Y-%m-%d %H:%M:%S'))}")
+    return f" (holder {', '.join(parts)})" if parts else ""
+
+
 def guard_claim(conn, t, me, force, what):
     """Changes to a task another Claude Code session has claimed need --force;
     a forced change leaves a `claim` note on the task. Adding to a claimed task
@@ -768,8 +780,8 @@ def guard_claim(conn, t, me, force, what):
     if t is None or not t["claimed_by"] or not me or t["claimed_by"] == me:
         return
     if not force:
-        raise UserError(f"{task_label(t)} {fmt_claim(t)}: another session's task; "
-                        f"{what} needs --force")
+        raise UserError(f"{task_label(t)} {fmt_claim(t)}: another session's task"
+                        f"{holder_activity(t)}; {what} needs --force")
     add_log(conn, t["case_id"], t["id"], "note", "claim",
             f"{me} changed {task_label(t)} while {fmt_claim(t)}: {what}")
 
@@ -778,6 +790,38 @@ def guard_log_task(conn, log_row, me, force, what):
     """guard_claim for the task a log line belongs to (case-level lines: none)."""
     if log_row["task_id"]:
         guard_claim(conn, get_task(conn, log_row["task_id"]), me, force, what)
+```
+
+A claim belongs to the conversation, not the session id. Claude Code gives a
+running conversation a new session id when it moves to the background (← to the
+agents view while busy), so `main` first moves claims held under an
+[earlier id](#claude-code-sessions) of the caller. `claimed_at` is kept and a
+`claim` note logged. Only Claude Code's own record of the move counts. A fork, a
+`/clear` or an idle holder is another session: those are never moved, and a
+refusal says when the holder was last active to help decide on `--force`.
+
+This runs before every command, not only those that change claims: `log`,
+`status` and `resume` show the holder too. It costs about 1 ms per other holder.
+
+```python tangle:~/.claude/plugins/casefile/bin/casefile
+def follow_claims(conn, me):
+    """Move claims held under earlier ids of this conversation to its current id."""
+    if not me:
+        return
+    holders = [r[0] for r in conn.execute(
+        "SELECT DISTINCT claimed_by FROM tasks WHERE claimed_by IS NOT NULL AND claimed_by != ?",
+        (me,),
+    )]
+    for old in holders:
+        if current_id(old) != me:
+            continue
+        with tx(conn):
+            for t in conn.execute(
+                "SELECT * FROM tasks WHERE claimed_by = ?", (old,)
+            ).fetchall():
+                conn.execute("UPDATE tasks SET claimed_by = ? WHERE id = ?", (me, t["id"]))
+                add_log(conn, t["case_id"], t["id"], "note", "claim",
+                        f"claim followed its conversation from session {old} to {me}")
 ```
 
 ### Cases
@@ -945,7 +989,7 @@ def cmd_task_ls(conn, args):
         where.append("t.status != 'done'")
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY t.updated_at DESC, t.id DESC"
+    sql += " ORDER BY c.updated_at DESC, c.id DESC, t.id"  # as in `status`
     rows = conn.execute(sql, params).fetchall()
     lines = [
         f"{fmt_id('task', r['id']):<6} {r['status']:<8} {fmt_id('case', r['case_id']):<6} {r['title']}"
@@ -1012,7 +1056,9 @@ def cmd_task_claim(conn, args):
         )
         if not cur.rowcount and t["claimed_by"] != me:
             if not args.force:
-                raise UserError(f"{task_label(t)} not claimable: {t['status']}, {fmt_claim(t)}")
+                holder = holder_activity(t) if t["claimed_by"] else ""
+                raise UserError(f"{task_label(t)} not claimable: {t['status']}, "
+                                f"{fmt_claim(t)}{holder}")
             conn.execute(
                 """UPDATE tasks SET
                      status = CASE WHEN status IN ('todo', 'done') THEN 'active'
@@ -1619,6 +1665,12 @@ def case_status(conn, c, focus_task=None, stale_days=7, here_ids=()):
         "SELECT max(created_at) FROM logs WHERE case_id = ?", (cid,)
     ).fetchone()[0]
     claude = claude_sessions(conn, "case_id = ?", (cid,))
+    # a folder a started task works in: its git state says nothing about done tasks
+    in_use = {(r["host"], r["path"]) for r in conn.execute(
+        """SELECT w.host, w.path FROM workspaces w JOIN tasks t ON t.id = w.task_id
+           WHERE t.case_id = ? AND t.status IN ('active', 'blocked')""",
+        (cid,),
+    )}
     warnings, task_data, counts = [], [], {}
     for t in tasks:
         tid, tref = t["id"], fmt_id("task", t["id"])
@@ -1640,9 +1692,10 @@ def case_status(conn, c, focus_task=None, stale_days=7, here_ids=()):
             live = workspace_status(w)
             g = git_state(w)
             wref = fmt_id("workspace", w["id"])
-            if live.startswith("MISSING") or live.startswith("now on"):
+            handed_on = t["status"] == "done" and (w["host"], w["path"]) in in_use
+            if live.startswith("MISSING") or (live.startswith("now on") and not handed_on):
                 warnings.append(f"{wref} ({tref}) {live}")
-            if t["status"] == "done" and g and (g["dirty"] or g["ahead"]):
+            if t["status"] == "done" and not handed_on and g and (g["dirty"] or g["ahead"]):
                 warnings.append(f"{wref} ({tref}) task done but {fmt_git(g)}")
             wss.append({**rowdict(w, "workspace"), "live": live, "git": g})
         task_data.append(
@@ -1860,7 +1913,7 @@ def db_blocks(conn, ref, caller, unclean=()):
         foreign = bool(t["claimed_by"] and caller) and t["claimed_by"] != caller
         if kind == "task":
             if foreign:
-                blocks.append(f"{task_label(t)} {fmt_claim(t)}")
+                blocks.append(f"{task_label(t)} {fmt_claim(t)}{holder_activity(t)}")
             closable.append(t["id"])
             continue
         clean = t["id"] not in with_items and t["id"] not in unclean
@@ -1871,7 +1924,8 @@ def db_blocks(conn, ref, caller, unclean=()):
             closable.append(t["id"])
         else:
             claim = f" ({fmt_claim(t)})" if t["claimed_by"] else ""
-            blocks.append(f"{tref} still {t['status']}: {t['title']}{claim}")
+            activity = holder_activity(t) if foreign else ""
+            blocks.append(f"{tref} still {t['status']}: {t['title']}{claim}{activity}")
     return blocks, closable
 
 
@@ -1948,6 +2002,13 @@ Each log stores the session id, host and cwd. Transcripts live per folder
 finds a session from the folder it ran in. `casefile claude C<n>` lists the
 sessions that logged there and prints `cd <cwd> && claude --resume <id>`.
 
+When a conversation moves to a new session id, Claude Code (2.1.352) ends the old
+transcript with a `continued-in` record naming the new one. `current_id` follows
+those records. If the old session is used again afterwards, newer messages follow
+the record and it counts as a session of its own. The record is undocumented:
+without it, ids are simply compared and a moved session has to take its task over
+with `--force`.
+
 ```python tangle:~/.claude/plugins/casefile/bin/casefile
 def find_transcript(claude_session):
     """Claude Code keeps transcripts at <config>/projects/<encoded cwd>/<id>.jsonl."""
@@ -1971,6 +2032,44 @@ def transcript_cwd(path):
     return None
 
 
+def continued_in(claude_session):
+    """The id this session moved to, if moving was the last thing it did."""
+    transcript = find_transcript(claude_session)
+    if not transcript:
+        return None
+    try:
+        with open(transcript, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - 65536))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("type") == "continued-in":
+            new = rec.get("continuedInSessionId")
+            return new if isinstance(new, str) and re.fullmatch(r"[\w-]+", new) else None
+        if rec.get("type") in ("user", "assistant"):
+            return None  # used again after the move, or never moved
+    return None
+
+
+def current_id(claude_session):
+    """Follow a conversation through its id changes to the id it has now."""
+    seen, cur = {claude_session}, claude_session
+    while new := continued_in(cur):
+        if new in seen:
+            return claude_session  # circular: no proof of anything
+        seen.add(new)
+        cur = new
+    return cur
+
+
 def claude_sessions(conn, scope_sql, scope_params):
     """Claude Code sessions that wrote logs in scope, newest first, each with the
     folder `claude --resume` must run in and whether this host has it."""
@@ -1988,19 +2087,21 @@ def claude_sessions(conn, scope_sql, scope_params):
     result = []
     for r in rows:
         d = dict(r)
-        transcript = find_transcript(d["id"])
+        # reopening an id the conversation has left would show an outdated copy
+        now = current_id(d["id"])
+        moved = find_transcript(now) if now != d["id"] else None
+        d["continued_in"] = now if moved else None
+        transcript = moved or find_transcript(d["id"])
         d["transcript"] = str(transcript) if transcript else None
         if transcript:
             d["cwd"] = transcript_cwd(transcript) or d["cwd"]
-            d["where"] = "local"
+            d["where"] = f"continued in {now}" if moved else "local"
         elif d["host"] and d["host"] != hostname():
             d["where"] = f"host {d['host']}"
         else:
             d["where"] = "transcript missing"
-        d["command"] = (
-            f"cd {d['cwd']} && claude --resume {d['id']}" if d["cwd"] else
-            f"claude --resume {d['id']}"
-        )
+        resume = f"claude --resume {d['continued_in'] or d['id']}"
+        d["command"] = f"cd {d['cwd']} && {resume}" if d["cwd"] else resume
         result.append(d)
     return result
 
@@ -2009,7 +2110,7 @@ def cmd_claude(conn, args):
     _, _, scope_sql, params = log_scope(conn, args.ref)
     sessions = claude_sessions(conn, scope_sql, params)
     if args.last:
-        local = [d for d in sessions if d["where"] == "local"]
+        local = [d for d in sessions if d["transcript"]]
         if not local:
             raise UserError(f"no resumable Claude Code session on this host for {args.ref}")
         out(args, local[0], local[0]["command"])
@@ -2356,6 +2457,7 @@ def main(argv=None):
         args.resolves = [i for group in args.resolves for i in group if i]
     try:
         conn = connect(args.db)
+        follow_claims(conn, claude_session_id())
         args.fn(conn, args)
     except UserError as e:
         print(f"casefile: {e}", file=sys.stderr)
@@ -2486,7 +2588,8 @@ A task claimed by another Claude Code session is that session's work. You may
 add to it — `casefile log T<n> …` (stderr notes the holder), move items onto
 it — but changing it (`task set`, release, resolving or moving off its items,
 its plan, removing its workspace or log lines) is refused. Pass `--force` only
-when the user confirms; it is logged on the task.
+when the user confirms; it is logged on the task. This conversation's own claims
+follow it automatically when it moves to the background.
 
 ## Background sessions
 
@@ -2540,9 +2643,11 @@ IDs yourself.
 4. If the output says `unclaimed: no Claude Code session id`, mention it; the
    task can be claimed later from a Claude Code session with
    `casefile task claim T<n>`.
-5. If the user has a plan, store it on the case:
+5. Only if the user gave or approved a plan, store it on the case:
    `casefile plan set C<n> <<'EOF'` … `EOF` (task plans only once there are
-   several tasks).
+   several tasks). Never write one that repeats the tasks, or a spec or other
+   document in the repo: it goes stale. Point to the document with `--ref` or
+   the case summary instead.
 6. If the conversation already holds decisions or next steps, log them
    (`casefile log T<n> -k decision|next ...`).
 7. Report the `case new` output line, and mention `/casefile:checkpoint` to save
@@ -2594,11 +2699,11 @@ IDs yourself.
      about to act on it, not just to summarise.
    * a task `claimed by <id>` of another session → do not work on it.
 4. If this session is to work on one task `T<n>`: `casefile task claim T<n>`.
-   A new Claude Code session has a new id, so resuming your own task usually
-   fails here. Then show the holder and claim age, run `casefile claude T<n>`
-   (shows whether the holder is an earlier session of this case), and **ask**
-   whether to take over with `casefile task claim T<n> --force`. Never force
-   unasked.
+   A new conversation has a new session id, so resuming your own task usually
+   fails here. Then show the holder, claim age and when it was last active, run
+   `casefile claude T<n>` (shows whether the holder is an earlier session of
+   this case), and **ask** whether to take over with `casefile task claim T<n>
+   --force`. Never force unasked.
 5. Reply briefly:
    * Goal (case title/summary) and task statuses.
    * Open next steps / blockers, in order.
@@ -2707,6 +2812,12 @@ IDs yourself.
    * The case plan was really T1's → offer `casefile plan show C1 | casefile
      plan set T1 --note "moved from C1"` plus a new overall plan on C1 (or
      `casefile plan clear C1`). Ask first.
+   * A change is refused because another session holds the claim → write
+     everything else first, then ask once whether to take the task over: name
+     it, the claim age and when the holder was last active (`casefile claude
+     T<n>` shows whether it is an earlier session of this case). Yes →
+     `casefile task claim T<n> --force`, then redo what was refused. Never
+     force unasked.
 7. `casefile ws add T<n> <path>` for folders/repos/worktrees worked in that are
    not yet registered.
 8. Plan changed in this conversation → `casefile plan set C<n>|T<n> --note
@@ -2758,8 +2869,10 @@ IDs yourself.
      the target with `casefile task add` / `casefile case new` if needed).
    * task still open → close it (`casefile close T<n>`), or move its items and
      close it.
-   * task claimed by another session → that session should close or release
-     it; `--force` only if the user confirms that session is gone.
+   * task claimed by another session → say when it was claimed, when the holder
+     was last active and whether `casefile claude T<n>` shows an earlier session
+     of this case, and ask whether to take it over. Yes → `casefile task claim
+     T<n> --force`, then continue. No → that session should close or release it.
    * uncommitted / unpushed → name the folder and the git step (commit, push,
      PR). Do not run git unless the user asks.
    `HEAD not merged` (`!`) does not block, but a closed case is hidden from

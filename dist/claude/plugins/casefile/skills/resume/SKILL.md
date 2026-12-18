@@ -35,11 +35,11 @@ IDs yourself.
      about to act on it, not just to summarise.
    * a task `claimed by <id>` of another session → do not work on it.
 4. If this session is to work on one task `T<n>`: `casefile task claim T<n>`.
-   A new Claude Code session has a new id, so resuming your own task usually
-   fails here. Then show the holder and claim age, run `casefile claude T<n>`
-   (shows whether the holder is an earlier session of this case), and **ask**
-   whether to take over with `casefile task claim T<n> --force`. Never force
-   unasked.
+   A new conversation has a new session id, so resuming your own task usually
+   fails here. Then show the holder, claim age and when it was last active, run
+   `casefile claude T<n>` (shows whether the holder is an earlier session of
+   this case), and **ask** whether to take over with `casefile task claim T<n>
+   --force`. Never force unasked.
 5. Reply briefly:
    * Goal (case title/summary) and task statuses.
    * Open next steps / blockers, in order.

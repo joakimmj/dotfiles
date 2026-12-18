@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -638,6 +639,32 @@ class CasefileTest(unittest.TestCase):
         self.assertIn("stale: no log for 10d", self.js("status", "C1")[0]["warnings"])
         self.assertEqual(len(self.js("status", "--all")), 2)
 
+    def test_done_task_in_a_folder_another_task_works_in(self):
+        repo, g = self.git_repo(upstream=True)
+        self.seed()  # T1 active, T2 todo
+        self.run_cli("ws", "add", "T1", str(repo))
+        self.run_cli("task", "set", "T1", "--status", "done", AS, "me")
+        self.run_cli("ws", "add", "T2", str(repo))
+        subprocess.run([*g, "checkout", "-q", "-b", "next"], check=True)
+        (repo / "new.txt").write_text("x")
+
+        def about_w1():
+            return [w for w in self.js("status", "C1")[0]["warnings"] if w.startswith("W1 ")]
+        self.assertEqual(len(about_w1()), 2)  # T2 has not started: T1's leftovers
+        self.run_cli("task", "claim", "T2", AS, "me")
+        self.assertEqual(about_w1(), [])
+        self.assertEqual(self.js("status", "T1")[0]["warnings"], [])
+        self.run_cli("task", "set", "T2", "--status", "done", "--force", AS, "me")
+        self.assertEqual(len(about_w1()), 2)  # nobody works there any more
+
+    def test_task_ls_order(self):
+        self.seed()
+        self.run_cli("case", "new", "Other", "--task", "Elsewhere")
+        self.run_cli("task", "add", "C1", "Docs")
+        self.raw().execute("UPDATE cases SET updated_at = '2020-01-01 00:00:00' WHERE id = 2")
+        self.run_cli("log", "T2", "touched last")
+        self.assertEqual([t["ref"] for t in self.js("task", "ls")], ["T1", "T2", "T4", "T3"])
+
     def test_workspace_git_detection(self):
         repo, g = self.git_repo()
         wt = self.dir / "wt"
@@ -687,6 +714,119 @@ class CasefileTest(unittest.TestCase):
             r = self.js("resume", "T1")
         self.assertEqual(r["last_claude_session"]["id"], "gone")
         self.assertEqual(r["recent_logs"][0]["claude_session"], "abc")
+
+    # --- conversations that change id -------------------------------------------
+
+    def transcript(self, sid, *records):
+        """Write a transcript: one message, then the given records."""
+        proj = self.dir / "claude" / "projects" / "-work"
+        proj.mkdir(parents=True, exist_ok=True)
+        lines = [{"type": "user", "cwd": "/work", "sessionId": sid}, *records]
+        (proj / f"{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+
+    @staticmethod
+    def moved_to(new):
+        return {"type": "continued-in", "continuedInSessionId": new}
+
+    def claude_home(self):
+        """Use the temp transcripts for the rest of the test."""
+        patch = unittest.mock.patch.dict("os.environ",
+                                         {"CLAUDE_CONFIG_DIR": str(self.dir / "claude")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_claim_follows_moved_conversation(self):
+        self.claude_home()
+        self.seed()  # T1 claimed by me
+        since = self.task("T1")["claimed_at"]
+        self.transcript("me", self.moved_to("bg1"), {"type": "cost-state"})
+        self.transcript("bg1", self.moved_to("bg2"))
+        self.transcript("bg2")
+        # someone else acting does not move it; a terminal does not either
+        self.assertIn("(holder continued in bg2, last active 0m ago)",
+                      self.fail_cli("task", "set", "T1", "--summary", "x", AS, "other"))
+        self.run_cli("status")
+        self.assertEqual(self.task("T1")["claimed_by"], "me")
+        # the conversation, two ids later, carries on as the claimant
+        self.run_cli("task", "set", "T1", "--summary", "done soon", AS, "bg2")
+        t = self.task("T1")
+        self.assertEqual((t["claimed_by"], t["claimed_at"]), ("bg2", since))
+        notes = [l["content"] for l in self.js("resume", "T1")["recent_logs"]
+                 if l["topic"] == "claim"]
+        self.assertEqual(notes, ["claim followed its conversation from session me to bg2"])
+        self.assertEqual([t["ref"] for t in self.js("task", "ls", "--mine", AS, "bg2")], ["T1"])
+        # the id it left is another session from now on
+        self.assertIn("another session's task",
+                      self.fail_cli("task", "set", "T1", "--summary", "x", AS, "me"))
+        self.assertEqual(self.js("close", "T1", AS, "bg2")["closed"], True)
+
+    def test_holder_activity_follows_a_move(self):
+        self.claude_home()
+        self.seed()  # T1 claimed by me
+        self.transcript("me", self.moved_to("bg"))
+        self.transcript("bg")
+        proj = self.dir / "claude" / "projects" / "-work"
+        for sid, minutes in (("me", 120), ("bg", 3)):
+            then = time.time() - minutes * 60
+            os.utime(proj / f"{sid}.jsonl", (then, then))
+        hint = "(holder continued in bg, last active 3m ago)"
+        for cmd in (["task", "set", "T1", "--summary", "x"], ["task", "claim", "T1"]):
+            with self.subTest(cmd):
+                self.assertIn(hint, self.fail_cli(*cmd, AS, "other"))
+        for ref in ("T1", "C1"):
+            with self.subTest(ref):
+                blocks = self.js("close", ref, "--dry-run", AS, "other")["blocks"]
+                self.assertTrue(any(hint in b for b in blocks), blocks)
+
+    def test_claim_stays_without_proof_of_a_move(self):
+        self.claude_home()
+        self.seed()  # T1 claimed by me
+        msg = {"type": "user", "sessionId": "me"}
+        cases = {
+            "no transcript": None,
+            "fork, both usable": [],
+            "used again after the move": [self.moved_to("new"), msg],
+            "moved elsewhere": [self.moved_to("third")],
+            "circular": [self.moved_to("new")],
+            "malformed id": [self.moved_to("*")],
+            "no id": [{"type": "continued-in"}],
+        }
+        for name, records in cases.items():
+            self.transcript("new", *([self.moved_to("me")] if name == "circular" else []))
+            if records is not None:
+                self.transcript("me", *records)
+            with self.subTest(name):
+                self.assertIn("another session's task",
+                              self.fail_cli("task", "set", "T1", "--summary", "x", AS, "new"))
+                self.assertEqual(self.task("T1")["claimed_by"], "me")
+
+    def test_claim_move_race_logs_once(self):
+        self.claude_home()
+        self.seed()
+        self.transcript("me", self.moved_to("new"))
+        procs = [subprocess.Popen(
+            [sys.executable, str(BIN), "--db", self.db, "task", "ls", "--mine"],
+            env={**os.environ, "CLAUDE_CODE_SESSION_ID": sid},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for sid in ["new", "other"] * 4]
+        for pr in procs:
+            _, err = pr.communicate()
+            self.assertEqual(pr.returncode, 0, err)
+        self.assertEqual(self.task("T1")["claimed_by"], "new")
+        self.assertEqual(self.raw().execute(
+            "SELECT count(*) FROM logs WHERE topic = 'claim'").fetchone()[0], 1)
+
+    def test_moved_session_resumes_under_new_id(self):
+        self.claude_home()
+        self.seed()
+        self.run_cli("log", "T1", "first", AS, "me")
+        self.transcript("me", self.moved_to("new"))
+        self.transcript("new")
+        s = self.js("claude", "C1")[0]
+        self.assertEqual((s["id"], s["continued_in"], s["where"]),
+                         ("me", "new", "continued in new"))
+        self.assertEqual(self.run_cli("claude", "C1", "--last"),
+                         "cd /work && claude --resume new")
 
 
 if __name__ == "__main__":
