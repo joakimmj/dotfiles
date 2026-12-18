@@ -36,8 +36,13 @@ TOOLS := $(sort $(foreach f,$(notdir $(wildcard configurations/*_*.md)),$(firstw
 # Build all configuration files
 build: $(TOOLS)
 
+# Blank lines between joined code blocks: two, as Python expects
+claude: TANGLE_FLAGS := --block-padding 2
+
 $(TOOLS): $(MD_TANGLE)
-	$(MD_TANGLE) $(sort $(wildcard configurations/$@_*.md)) -f -d dist/$@/
+	$(MD_TANGLE) $(sort $(wildcard configurations/$@_*.md)) -f $(TANGLE_FLAGS) -d dist/$@/
+	@# md-tangle writes plain files; plugin skills run bin/* from PATH
+	@if [ "$@" = claude ]; then chmod +x dist/claude/plugins/*/bin/*; fi
 
 # Check that tangled Lua matches the stylua rules
 check:

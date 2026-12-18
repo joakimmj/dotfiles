@@ -11,9 +11,9 @@
       "description": "Token-efficient speaking style (no-fluff)."
     },
     {
-      "name": "worklog",
-      "source": "./dist/claude/plugins/worklog",
-      "description": "Durable session/task/workspace/log memory (SQLite + FTS5) to resume work across sessions."
+      "name": "casefile",
+      "source": "./dist/claude/plugins/casefile",
+      "description": "Durable case/task/workspace/log memory (SQLite + FTS5) shared by Claude Code sessions: resume, plans, task claims."
     },
     {
       "name": "scribe",

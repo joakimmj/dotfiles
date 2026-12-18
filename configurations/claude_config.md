@@ -4,7 +4,7 @@ tool: claude
 tags: [ai]
 ---
 <!-- SYNAPSES -->
-- **down:** [claude_no_fluff](claude_no_fluff.md), [claude_worklog](claude_worklog.md), [claude_scribe](claude_scribe.md)
+- **down:** [claude_no_fluff](claude_no_fluff.md), [claude_casefile](claude_casefile.md), [claude_scribe](claude_scribe.md)
 ***
 <!-- /SYNAPSES -->
 
@@ -34,7 +34,7 @@ committed. Adding a plugin = new `claude_<name>.md` + an entry in that file.
 | Plugin | Doc |
 | --- | --- |
 | `no-fluff` | [claude_no_fluff](claude_no_fluff.md) |
-| `worklog` | [claude_worklog](claude_worklog.md) |
+| `casefile` | [claude_casefile](claude_casefile.md) |
 | `scribe` (handover, study-notes) | [claude_scribe](claude_scribe.md) |
 
 Any machine (pulls from GitHub, so push first):

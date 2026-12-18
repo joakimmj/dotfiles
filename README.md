@@ -13,7 +13,8 @@ tangled with the CLI tool [md-tangle][1].
 * [bin](configurations/bin_config.md)
 * [claude](configurations/claude_config.md)
     * [no-fluff plugin](configurations/claude_no_fluff.md)
-    * [worklog plugin](configurations/claude_worklog.md)
+    * [casefile plugin](configurations/claude_casefile.md)
+        * [tests](configurations/claude_casefile_test.md)
     * [scribe plugin](configurations/claude_scribe.md)
         * [handover skill](configurations/claude_scribe_handover.md)
         * [study-notes skill](configurations/claude_scribe_study_notes.md)
@@ -58,7 +59,7 @@ md-tangle configurations/bin_config.md
 
 Or update the [sources](dist) with:
 ```bash
-./build.sh
+make build
 ```
 
 To exit the virtual environment:
