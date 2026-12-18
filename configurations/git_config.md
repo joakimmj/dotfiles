@@ -275,6 +275,7 @@ Set files to ignore by default.
 .tmp.*
 .factorypath
 .worktrees
+CLAUDE.local.md
 ```
 
 `.worktrees` is where the `wt` helper (see [bash worktrees](bash_worktrees.md)) creates worktrees.
