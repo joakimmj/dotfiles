@@ -5,7 +5,7 @@ tags: [ai, plugin, casefile, sqlite]
 ---
 <!-- SYNAPSES -->
 - **up:** [claude_config](claude_config.md)
-- **down:** [claude_casefile_test](claude_casefile_test.md)
+- **down:** [claude_casefile_test](claude_casefile_test.md), [claude_casefile_view](claude_casefile_view.md)
 ***
 <!-- /SYNAPSES -->
 
@@ -51,7 +51,8 @@ tags: [ai, plugin, casefile, sqlite]
 
 Durable, searchable memory for one ongoing matter — a **case** — that spans
 many Claude Code sessions, folders and machines. A single-file Python CLI
-(stdlib only) over SQLite + FTS5, plus skills that drive it. Nothing is captured
+(stdlib only) over SQLite + FTS5, plus skills that drive it and a
+[pane](claude_casefile_view.md) that shows the current case. Nothing is captured
 by hooks: a case holds what was explicitly written, so a fresh session (or a
 background session working on one task) picks up exactly where another stopped.
 
@@ -94,6 +95,7 @@ PATH.
 /casefile:checkpoint [T<n>]      # distil this conversation into log lines
 /casefile:status [C<n>|T<n>]     # overview + warnings (also model-invocable)
 /casefile:close [C<n>|T<n>]      # settle open items, then close
+/casefile:view                   # open or close the pane: case, tasks, plans
 ```
 
 Outside Claude Code, run the CLI directly:
@@ -156,15 +158,18 @@ front, so tasks go through the pool):
 
 Exit codes: **0** ok · **1** refused / not found / blocked / `plan show` with
 no plan · **2** usage error. `--json` objects carry `ref` (`C1`, `T1`, …) plus
-the table columns, without plan text (`has_plan` instead). Breaking changes to
-commands or JSON bump the minor version.
+the table columns, without plan text (`has_plan` instead). Tasks in `status` and
+`resume` also carry `holder`, null when unclaimed: `session` (the holder's current
+id), `continued_in` (that id, if the conversation [moved](#claude-code-sessions)
+after claiming) and `last_active` (UTC, null when its transcript is missing).
+Breaking changes to commands or JSON bump the minor version.
 
 ## Plugin manifest
 
 ```json tangle:~/.claude/plugins/casefile/.claude-plugin/plugin.json
 {
   "name": "casefile",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Durable case/task/workspace/log memory (SQLite + FTS5) shared by Claude Code sessions: resume, plans, task claims.",
   "author": {
     "name": "zero_ir",
@@ -761,14 +766,29 @@ Claims are an agreement between cooperating sessions, not security: anyone can
 set the variable.
 
 ```python tangle:~/.claude/plugins/casefile/bin/casefile
-def holder_activity(t):
-    """' (holder last active 25m ago)' from the holder's transcript, or ''. A
-    moved conversation is active under its current id, not the one claiming."""
+def holder_info(t):
+    """Who holds the claim now, or None. A moved conversation is active under its
+    current id, not the one claiming."""
+    if not t["claimed_by"]:
+        return None
     now = current_id(t["claimed_by"])
-    parts = [f"continued in {now}"] if now != t["claimed_by"] else []
+    last = None
     if transcript := find_transcript(now):
         then = datetime.fromtimestamp(transcript.stat().st_mtime, timezone.utc)
-        parts.append(f"last active {ago(then.strftime('%Y-%m-%d %H:%M:%S'))}")
+        last = then.strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "session": now,
+        "continued_in": now if now != t["claimed_by"] else None,
+        "last_active": last,
+    }
+
+
+def holder_activity(t):
+    """' (holder last active 25m ago)', or '' when nothing is known."""
+    h = holder_info(t)
+    parts = [f"continued in {h['continued_in']}"] if h["continued_in"] else []
+    if h["last_active"]:
+        parts.append(f"last active {ago(h['last_active'])}")
     return f" (holder {', '.join(parts)})" if parts else ""
 
 
@@ -1207,9 +1227,11 @@ can be matched from another clone or machine.
 
 ```python tangle:~/.claude/plugins/casefile/bin/casefile
 def git(path, *args):
+    """Output of a read-only git command, or None. Takes no optional locks, so a
+    poll of `status` never blocks the user's own git command."""
     try:
         res = subprocess.run(
-            ["git", "-C", str(path), *args],
+            ["git", "--no-optional-locks", "-C", str(path), *args],
             capture_output=True,
             text=True,
             timeout=5,
@@ -1701,6 +1723,7 @@ def case_status(conn, c, focus_task=None, stale_days=7, here_ids=()):
         task_data.append(
             {
                 **rowdict(t, "task"),
+                "holder": holder_info(t),
                 "open_items": [rowdict(r, "log") for r in mine],
                 "blockers": [r["content"] for r in blockers],
                 "workspaces": wss,
@@ -2005,7 +2028,10 @@ sessions that logged there and prints `cd <cwd> && claude --resume <id>`.
 When a conversation moves to a new session id, Claude Code (2.1.352) ends the old
 transcript with a `continued-in` record naming the new one. `current_id` follows
 those records. If the old session is used again afterwards, newer messages follow
-the record and it counts as a session of its own. The record is undocumented:
+the record and it counts as a session of its own. A new id without a transcript
+holds nothing (it was stopped before its first message), so the conversation is
+still under the old one, unless the new id is the one asking. The record is
+undocumented:
 without it, ids are simply compared and a moved session has to take its task over
 with `--force`.
 
@@ -2065,6 +2091,8 @@ def current_id(claude_session):
     while new := continued_in(cur):
         if new in seen:
             return claude_session  # circular: no proof of anything
+        if new != caller_id() and not find_transcript(new):
+            break  # stopped before its first message: nothing moved
         seen.add(new)
         cur = new
     return cur
@@ -2189,6 +2217,7 @@ def cmd_resume(conn, args):
         "tasks": [
             {
                 **rowdict(t, "task"),
+                "holder": holder_info(t),
                 "workspaces": [
                     {**rowdict(w, "workspace"), "live": workspace_status(w)}
                     for w in ws_by_task.get(t["id"], [])

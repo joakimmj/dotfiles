@@ -778,6 +778,53 @@ class CasefileTest(unittest.TestCase):
                 blocks = self.js("close", ref, "--dry-run", AS, "other")["blocks"]
                 self.assertTrue(any(hint in b for b in blocks), blocks)
 
+    def test_holder_in_json(self):
+        self.claude_home()
+        self.seed()  # T1 claimed by me, T2 unclaimed
+
+        def holders():
+            status = self.js("status", "C1")[0]["tasks"]
+            resume = self.js("resume", "C1")["tasks"]
+            self.assertEqual([t["holder"] for t in status], [t["holder"] for t in resume])
+            return [t["holder"] for t in status]
+        self.assertEqual(holders(), [
+            {"session": "me", "continued_in": None, "last_active": None}, None])
+        self.transcript("me")
+        path = self.dir / "claude" / "projects" / "-work" / "me.jsonl"
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+        self.assertEqual(holders()[0], {"session": "me", "continued_in": None,
+                                        "last_active": "2023-11-14 22:13:20"})
+        self.transcript("me", self.moved_to("bg"))
+        self.transcript("bg")
+        os.utime(path.with_name("bg.jsonl"), (1_700_000_060, 1_700_000_060))
+        self.assertEqual(holders()[0], {"session": "bg", "continued_in": "bg",
+                                        "last_active": "2023-11-14 22:14:20"})
+
+    def test_move_to_a_session_that_never_started(self):
+        self.claude_home()
+        self.seed()  # T1 claimed by me
+        self.run_cli("log", "T1", "first", AS, "me")
+        self.transcript("me", self.moved_to("bg"))  # bg has no transcript
+        self.assertEqual(self.js("status", "C1")[0]["tasks"][0]["holder"]["session"], "me")
+        self.assertEqual(self.run_cli("claude", "C1", "--last"),
+                         "cd /work && claude --resume me")
+        self.run_cli("task", "set", "T1", "--summary", "x", AS, "me")
+        # its first command may come before its transcript is written
+        self.run_cli("task", "set", "T1", "--summary", "y", AS, "bg")
+        self.assertEqual(self.task("T1")["claimed_by"], "bg")
+
+    def test_status_leaves_the_git_index_alone(self):
+        repo, g = self.git_repo()
+        (repo / "a.txt").write_text("x")
+        subprocess.run([*g, "add", "a.txt"], check=True)
+        self.seed()
+        self.run_cli("ws", "add", "T1", str(repo))
+        os.utime(repo / "a.txt", (1_700_000_000, 1_700_000_000))  # a plain status would refresh it
+        index = repo / ".git" / "index"
+        before = index.read_bytes()
+        self.js("status", "C1")
+        self.assertEqual(index.read_bytes(), before)
+
     def test_claim_stays_without_proof_of_a_move(self):
         self.claude_home()
         self.seed()  # T1 claimed by me

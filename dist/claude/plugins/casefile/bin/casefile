@@ -426,14 +426,29 @@ def fmt_claim(t):
             f" ({ago(t['claimed_at'])})")
 
 
-def holder_activity(t):
-    """' (holder last active 25m ago)' from the holder's transcript, or ''. A
-    moved conversation is active under its current id, not the one claiming."""
+def holder_info(t):
+    """Who holds the claim now, or None. A moved conversation is active under its
+    current id, not the one claiming."""
+    if not t["claimed_by"]:
+        return None
     now = current_id(t["claimed_by"])
-    parts = [f"continued in {now}"] if now != t["claimed_by"] else []
+    last = None
     if transcript := find_transcript(now):
         then = datetime.fromtimestamp(transcript.stat().st_mtime, timezone.utc)
-        parts.append(f"last active {ago(then.strftime('%Y-%m-%d %H:%M:%S'))}")
+        last = then.strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "session": now,
+        "continued_in": now if now != t["claimed_by"] else None,
+        "last_active": last,
+    }
+
+
+def holder_activity(t):
+    """' (holder last active 25m ago)', or '' when nothing is known."""
+    h = holder_info(t)
+    parts = [f"continued in {h['continued_in']}"] if h["continued_in"] else []
+    if h["last_active"]:
+        parts.append(f"last active {ago(h['last_active'])}")
     return f" (holder {', '.join(parts)})" if parts else ""
 
 
@@ -817,9 +832,11 @@ def cmd_plan_show(conn, args):
 
 
 def git(path, *args):
+    """Output of a read-only git command, or None. Takes no optional locks, so a
+    poll of `status` never blocks the user's own git command."""
     try:
         res = subprocess.run(
-            ["git", "-C", str(path), *args],
+            ["git", "--no-optional-locks", "-C", str(path), *args],
             capture_output=True,
             text=True,
             timeout=5,
@@ -1269,6 +1286,7 @@ def case_status(conn, c, focus_task=None, stale_days=7, here_ids=()):
         task_data.append(
             {
                 **rowdict(t, "task"),
+                "holder": holder_info(t),
                 "open_items": [rowdict(r, "log") for r in mine],
                 "blockers": [r["content"] for r in blockers],
                 "workspaces": wss,
@@ -1591,6 +1609,8 @@ def current_id(claude_session):
     while new := continued_in(cur):
         if new in seen:
             return claude_session  # circular: no proof of anything
+        if new != caller_id() and not find_transcript(new):
+            break  # stopped before its first message: nothing moved
         seen.add(new)
         cur = new
     return cur
@@ -1709,6 +1729,7 @@ def cmd_resume(conn, args):
         "tasks": [
             {
                 **rowdict(t, "task"),
+                "holder": holder_info(t),
                 "workspaces": [
                     {**rowdict(w, "workspace"), "live": workspace_status(w)}
                     for w in ws_by_task.get(t["id"], [])

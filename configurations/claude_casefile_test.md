@@ -806,6 +806,53 @@ class CasefileTest(unittest.TestCase):
                 blocks = self.js("close", ref, "--dry-run", AS, "other")["blocks"]
                 self.assertTrue(any(hint in b for b in blocks), blocks)
 
+    def test_holder_in_json(self):
+        self.claude_home()
+        self.seed()  # T1 claimed by me, T2 unclaimed
+
+        def holders():
+            status = self.js("status", "C1")[0]["tasks"]
+            resume = self.js("resume", "C1")["tasks"]
+            self.assertEqual([t["holder"] for t in status], [t["holder"] for t in resume])
+            return [t["holder"] for t in status]
+        self.assertEqual(holders(), [
+            {"session": "me", "continued_in": None, "last_active": None}, None])
+        self.transcript("me")
+        path = self.dir / "claude" / "projects" / "-work" / "me.jsonl"
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+        self.assertEqual(holders()[0], {"session": "me", "continued_in": None,
+                                        "last_active": "2023-11-14 22:13:20"})
+        self.transcript("me", self.moved_to("bg"))
+        self.transcript("bg")
+        os.utime(path.with_name("bg.jsonl"), (1_700_000_060, 1_700_000_060))
+        self.assertEqual(holders()[0], {"session": "bg", "continued_in": "bg",
+                                        "last_active": "2023-11-14 22:14:20"})
+
+    def test_move_to_a_session_that_never_started(self):
+        self.claude_home()
+        self.seed()  # T1 claimed by me
+        self.run_cli("log", "T1", "first", AS, "me")
+        self.transcript("me", self.moved_to("bg"))  # bg has no transcript
+        self.assertEqual(self.js("status", "C1")[0]["tasks"][0]["holder"]["session"], "me")
+        self.assertEqual(self.run_cli("claude", "C1", "--last"),
+                         "cd /work && claude --resume me")
+        self.run_cli("task", "set", "T1", "--summary", "x", AS, "me")
+        # its first command may come before its transcript is written
+        self.run_cli("task", "set", "T1", "--summary", "y", AS, "bg")
+        self.assertEqual(self.task("T1")["claimed_by"], "bg")
+
+    def test_status_leaves_the_git_index_alone(self):
+        repo, g = self.git_repo()
+        (repo / "a.txt").write_text("x")
+        subprocess.run([*g, "add", "a.txt"], check=True)
+        self.seed()
+        self.run_cli("ws", "add", "T1", str(repo))
+        os.utime(repo / "a.txt", (1_700_000_000, 1_700_000_000))  # a plain status would refresh it
+        index = repo / ".git" / "index"
+        before = index.read_bytes()
+        self.js("status", "C1")
+        self.assertEqual(index.read_bytes(), before)
+
     def test_claim_stays_without_proof_of_a_move(self):
         self.claude_home()
         self.seed()  # T1 claimed by me
@@ -859,4 +906,429 @@ class CasefileTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+```
+
+## Pane tests
+
+For the [pane](claude_casefile_view.md). Claude Code's own test kit loads the mod
+without a session; `casefile` and `claude` are stubbed:
+
+```sh
+claude plugin test ~/dev/dotfiles/dist/claude/plugins/casefile
+```
+
+### Shared case
+
+```ts tangle:~/.claude/plugins/casefile/hooks/fixture.ts
+import type { Case, Digest, Task } from './model'
+
+export function task(fields: Partial<Task>): Task {
+  return {
+    ref: 'T1', title: 'Backend', status: 'todo', summary: '', external_ref: null,
+    claimed_by: null, claimed_at: null, has_plan: false, plan_updated_at: null,
+    holder: null, open_items: [], workspaces: [], ...fields,
+  }
+}
+
+/** T1 done, T2 claimed by `me` with a plan, T3 claimed by `other`. */
+export function aCase(fields: Partial<Case> = {}): Case {
+  return {
+    ref: 'C1', title: 'Auth migration', status: 'open', summary: 'Move to OIDC',
+    updated_at: '2026-01-01 12:00:00', has_plan: false, plan_updated_at: null,
+    task_counts: { done: 1, active: 2 }, open_items: 1,
+    warnings: ['W2 (T2) 2 uncommitted'],
+    tasks: [
+      task({ ref: 'T1', title: 'Backend', status: 'done' }),
+      task({
+        ref: 'T2', title: 'Frontend', status: 'active', has_plan: true,
+        claimed_by: 'me', claimed_at: '2026-01-01 11:00:00',
+        holder: { session: 'me', continued_in: null, last_active: null },
+        open_items: [{ ref: 'L4', kind: 'next', content: 'Wire the login form' }],
+      }),
+      task({
+        ref: 'T3', title: 'Infra', status: 'active',
+        claimed_by: 'old', claimed_at: '2026-01-01 10:00:00',
+        holder: { session: 'other', continued_in: 'other', last_active: '2026-01-01 11:57:00' },
+      }),
+    ],
+    ...fields,
+  }
+}
+
+/** Open: one step on the case, one on T2, a blocker on T3. Seven decisions. */
+export function aDigest(): Digest {
+  const log = (n: number, task_id: number | null, kind: string, content: string) =>
+    ({ ref: `L${n}`, task_id, kind, content })
+  const open = [
+    log(4, 2, 'next', 'Wire the login form'),
+    log(5, null, 'next', 'Tell the team'),
+    log(6, 3, 'blocker', 'No DNS access'),
+  ]
+  return {
+    open_items: open,
+    recent_logs: [
+      ...open,
+      ...[11, 12, 13, 14, 15, 16, 17].map(n => log(n, null, 'decision', `Decision ${n}`)),
+      log(18, 1, 'done', 'Backend shipped'),
+    ],
+  }
+}
+```
+
+### Model
+
+```ts tangle:~/.claude/plugins/casefile/hooks/model.test.ts
+import { expect, test } from 'claude-code/testing'
+
+import { aCase, aDigest, task } from './fixture'
+import { ago, changedSince, claimant, fit, gitLine, ordered, overview, pickCase, planText, warningsFor } from './model'
+
+const NOW = Date.parse('2026-01-01T12:00:00Z')
+
+test('the folder picks the case, claims settle a tie or stand in', () => {
+  const here = (ref: string, status = 'open') => ({ case: ref, case_status: status })
+  expect(pickCase([here('C2'), here('C1')], [])).toBe('C2')
+  expect(pickCase([here('C2'), here('C1')], [{ case_id: 1 }])).toBe('C1')
+  expect(pickCase([here('C2', 'closed'), here('C1', 'paused')], [])).toBe('C1')
+  expect(pickCase([here('C2', 'closed')], [{ case_id: 3 }])).toBe('C3')
+  expect(pickCase([here('C2')], [{ case_id: 3 }])).toBe('C2')
+  expect(pickCase([], [])).toBe(null)
+})
+
+test('the claimant line says what the holder is doing', () => {
+  const t3 = aCase().tasks[2]!
+  const line = (agent: object | null) =>
+    claimant(t3, 'me', agent ? [{ sessionId: 'other', name: 'infra', ...agent }] : [], NOW)?.text
+  expect(line({ status: 'busy' })).toBe('infra · working')
+  expect(line({ status: 'idle' })).toBe('infra · idle')
+  expect(line({ status: 'waiting', waitingFor: 'permission prompt' })).toBe('infra · waiting: permission prompt')
+  expect(line({ state: 'stopped' })).toBe('infra · not running · last active 3m ago')
+  expect(line(null)).toBe('session other · last active 3m ago')
+  expect(claimant(t3, 'other', [], NOW)?.text).toBe('this session')
+  expect(claimant(task({}), 'me', [], NOW)).toBe(null)
+})
+
+test('a live run wins over an ended one of the same conversation', () => {
+  const rows = [{ sessionId: 'other', name: 'infra' }, { sessionId: 'other', name: 'infra', status: 'idle' }]
+  expect(claimant(aCase().tasks[2]!, 'me', rows, NOW)?.text).toBe('infra · idle')
+})
+
+test('a missing transcript leaves the activity unknown', () => {
+  const t = task({
+    claimed_by: 'gone', claimed_at: '2025-12-30 12:00:00',
+    holder: { session: 'gone', continued_in: null, last_active: null },
+  })
+  expect(claimant(t, 'me', [], NOW)?.text).toBe('session gone · claimed 2d ago, activity unknown')
+})
+
+test('ages', () => {
+  expect(ago('2026-01-01 11:59:30', NOW)).toBe('0m ago')
+  expect(ago('2026-01-01 09:00:00', NOW)).toBe('3h ago')
+  expect(ago('2025-12-29 12:00:00', NOW)).toBe('3d ago')
+})
+
+test('a change is an update in the second the command started, or later', () => {
+  const c = aCase()
+  expect(changedSince(c, NOW + 900)).toBe(true)
+  expect(changedSince(c, NOW + 1000)).toBe(false)
+})
+
+test('unfinished tasks come first; warnings belong to their task', () => {
+  const c = aCase({ warnings: ['T2 Frontend: active', 'W1 (T2) dirty', 'T21 Other: active', 'stale'] })
+  expect(ordered(c.tasks).map(t => t.ref)).toEqual(['T2', 'T3', 'T1'])
+  expect(warningsFor(c, 'T2')).toEqual(['T2 Frontend: active', 'W1 (T2) dirty'])
+})
+
+test('the overview groups open items and keeps the newest results', () => {
+  const o = overview(aCase(), aDigest())
+  expect(o.blockers.map(l => l.ref)).toEqual(['L6'])
+  expect(o.next.map(g => [g.task?.ref ?? null, g.items.map(l => l.ref)])).toEqual([[null, ['L5']], ['T2', ['L4']]])
+  expect(o.decisions.map(l => l.ref)).toEqual(['L17', 'L16', 'L15', 'L14', 'L13'])
+  expect(o.done.map(l => l.ref)).toEqual(['L18'])
+})
+
+test('text is cut and cleaned', () => {
+  expect(fit('a\nb  c', 10)).toBe('a b c')
+  expect(fit('abcdef', 4)).toBe('abc…')
+  expect(planText('a\r\nb\u001b[0m\tc', 'T1')).toBe('a\nb[0m\tc')
+  const long = planText('x'.repeat(90000), 'T1')
+  expect(long.length < 81000).toBe(true)
+  expect(long.endsWith('`casefile plan show T1`')).toBe(true)
+})
+
+test('git state', () => {
+  expect(gitLine(null)).toBe('')
+  expect(gitLine({ dirty: 0, upstream: true, ahead: 0, behind: 0 })).toBe('clean')
+  expect(gitLine({ dirty: 2, upstream: false, ahead: null, behind: null })).toBe('2 uncommitted · no upstream')
+  expect(gitLine({ dirty: 0, upstream: true, ahead: 1, behind: 3 })).toBe('clean · ↑1 unpushed · ↓3 behind')
+})
+```
+
+### Pane
+
+`world` stands in for Claude Code and both programs, and records what the mod
+opens and runs.
+
+```tsx tangle:~/.claude/plugins/casefile/hooks/pane.test.tsx
+import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
+
+import { aCase, aDigest } from './fixture'
+import type { Case } from './model'
+
+const NOW = Date.parse('2026-01-01T12:00:00Z')
+
+const PANE = {
+  plugin: 'casefile',
+  component: 'Pane',
+  requestId: 'casefile',
+  props: {
+    title: 'casefile',
+    isFocused: true,
+    bodyColumns: 60,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+type World = {
+  current: Case | null
+  fails: string | null
+  isOpen: boolean
+  isWide: boolean
+  hasSurface: boolean
+  opens: { focus?: true }[]
+  runs: string[]
+  toasts: string[]
+  clock: ReturnType<typeof mock.clock>
+}
+
+function world(on: Parameters<TestBody>[1]): World {
+  const w: World = {
+    current: aCase(), fails: null, isOpen: false, isWide: true, hasSurface: true,
+    opens: [], runs: [], toasts: [], clock: mock.clock(on, { now: NOW }),
+  }
+  const ran = (stdout: string) => ({
+    value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  })
+  on('process.run', ($, e) => {
+    const line = e.argv.slice(1).join(' ')
+    if (e.argv[0] === 'claude') return ran('[{"sessionId":"other","name":"infra","status":"busy"}]')
+    w.runs.push(`${e.init?.env?.CLAUDE_CODE_SESSION_ID}: ${line}`)
+    if (w.fails) {
+      return { value: { exitCode: 1, stdout: '', stderr: w.fails, isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (line === '--json here') return ran(JSON.stringify(w.current ? [{ case: 'C1', case_status: 'open' }] : []))
+    if (line === '--json status C1') return ran(JSON.stringify([w.current]))
+    if (line === '--json resume C1 --logs 50') return ran(JSON.stringify(aDigest()))
+    if (line === 'plan show T2') return ran('# The plan\n\nStep one.')
+    return ran('[]')
+  })
+  on('session.id', () => ({ value: 'me' }))
+  on('session.surfaces', () => ({ value: w.hasSurface ? ['terminal'] : [] }))
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('tool.call', () => ({ result: {} }))
+  on('ui.panes', () => ({
+    value: w.isOpen ? [{ id: 'casefile', title: 'casefile', isShown: true, isFocused: false, isPlaced: true }] : [],
+  }))
+  on('ui.open', ($, e) => {
+    w.opens.push(e.focus ? { focus: true } : {})
+    w.isOpen = w.isWide
+    return { value: w.isWide ? { isPlaced: true } : { isPlaced: false, reason: 'too narrow' } }
+  })
+  on('ui.close', () => {
+    w.isOpen = false
+    return { value: undefined }
+  })
+  on('ui.scroll', () => ({}))
+  on('ui.toast', ($, e) => {
+    w.toasts.push(e.text)
+    return { value: undefined }
+  })
+  return w
+}
+
+const VIEW = {
+  command: 'casefile:view',
+  args: '',
+  origin: { kind: 'composer' },
+  presentation: { isFullscreen: true, columns: 160 },
+} as const
+
+const START = { cwd: '/work', surface: 'terminal', isInteractive: true } as const
+
+test('the command opens the pane with the keyboard, then closes it', async ($, on) => {
+  const w = world(on)
+  expect(await $.command.run(VIEW)).toEqual({})
+  expect(w.opens).toEqual([{ focus: true }])
+  expect(w.runs).toContain('me: --json status C1')
+  await $.command.run(VIEW)
+  expect(w.isOpen).toBe(false)
+})
+
+test('where nothing can be drawn, the command says why', async ($, on) => {
+  const w = world(on)
+  w.isWide = false
+  const answer = await $.command.run(VIEW)
+  expect(answer.text).toBe("The casefile pane can't be drawn here: too narrow")
+})
+
+test('the case screen, on every surface', async ($, on) => {
+  world(on)
+  await $.command.run(VIEW)
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    for (const text of [/Auth migration/, /C1 · open/, /2 uncommitted/, /Frontend/, /this session/, /infra · working/]) {
+      expect(await ui.find({ type: 'Text', text })).toBeDefined()
+    }
+    await ui.unmount()
+  }
+})
+
+test('the focus line follows the keyboard', async ($, on) => {
+  world(on)
+  await $.command.run(VIEW)
+  const focused = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await focused.find({ type: 'Text', text: '● focused' })).toBeDefined()
+  await focused.unmount()
+  const not = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, isFocused: false } })
+  expect(await not.find({ type: 'Text', text: /unfocused.*ctrl\+x tab/ })).toBeDefined()
+  await not.unmount()
+})
+
+test('a task, its plan, and back again', async ($, on) => {
+  const w = world(on)
+  await $.command.run(VIEW)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'T2' }))?.props.hotkey).toBe('1')
+  expect(await ui.find({ key: 'plan' })).toBe(undefined)
+  await ui.press({ key: 'T2' })
+  expect(await ui.find({ type: 'Text', text: /Wire the login form/ })).toBeDefined()
+  await ui.press({ key: 'plan' })
+  expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# The plan\n\nStep one.')
+  expect(w.runs).toContain('me: plan show T2')
+  await ui.press({ key: 'back' })
+  expect(await ui.find({ type: 'Text', text: /Wire the login form/ })).toBeDefined()
+  await ui.press({ key: 'back' })
+  expect(await ui.find({ key: 'T3' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the overview, on every surface, read only while it is open', async ($, on) => {
+  const w = world(on)
+  await $.command.run(VIEW)
+  expect(w.runs.some(r => r.includes('resume'))).toBe(false)
+  const first = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await first.press({ key: 'overview' })
+  await first.unmount()
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    for (const text of ['Whole case', 'Tell the team', 'Wire the login form', 'No DNS access', 'T3 · L6', 'Decision 17', 'Backend shipped']) {
+      expect(await ui.find({ type: 'Text', text })).toBeDefined()
+    }
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'back' })
+  expect(await ui.find({ key: 'T2' })).toBeDefined()
+  w.runs.length = 0
+  await ui.press({ key: 'reload' })
+  expect(w.runs.some(r => r.includes('resume'))).toBe(false)
+  await ui.unmount()
+})
+
+test('the task list shows an external ref only when it fits', async ($, on) => {
+  const w = world(on)
+  const [t1, t2] = aCase().tasks
+  w.current = aCase({ tasks: [{ ...t1!, external_ref: 'PROJ-42' }, { ...t2!, external_ref: 'docs/a/long/path.md §21' }] })
+  await $.command.run(VIEW)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: 'T1 · PROJ-42' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'T2 · plan' })).toBeDefined()
+  await ui.press({ key: 'T2' })
+  expect(await ui.find({ type: 'Text', text: /docs\/a\/long\/path\.md §21/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('no case, and a failing CLI', async ($, on) => {
+  const w = world(on)
+  w.current = null
+  await $.command.run(VIEW)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /No open case/ })).toBeDefined()
+  w.current = aCase()
+  await ui.press({ key: 'reload' })
+  expect(await ui.find({ key: 'T2' })).toBeDefined()
+  w.fails = 'casefile: database is locked\nmore'
+  await ui.press({ key: 'reload' })
+  expect(await ui.find({ type: 'Text', text: 'database is locked' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Showing what was read 0m ago/ })).toBeDefined()
+  expect(await ui.find({ key: 'T2' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a reload shows when it read, also when nothing changed', async ($, on) => {
+  const w = world(on)
+  await $.command.run(VIEW)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^read \d\d:00:00$/ })).toBeDefined()
+  await w.clock.advance(7000)
+  await ui.press({ key: 'reload' })
+  expect(await ui.find({ type: 'Text', text: /^read \d\d:00:07$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('it polls only while it is open', async ($, on) => {
+  const w = world(on)
+  await $.session.start(START)
+  await w.clock.advance(60000)
+  expect(w.runs).toEqual([])
+  await $.command.run(VIEW)
+  w.runs.length = 0
+  await w.clock.advance(15000)
+  expect(w.runs).toEqual(['me: --json status C1'])
+})
+
+test('a change opens it without the keyboard, also after a close; a read does not', async ($, on) => {
+  const w = world(on)
+  const bash = async (command: string) => {
+    await $.tool.call({ tool: 'Bash', command })
+    await w.clock.settle()
+  }
+  await w.clock.advance(5000)
+  await bash('casefile status')
+  expect(w.opens).toEqual([])
+  expect(w.runs.length > 0).toBe(true)
+  w.current = aCase({ updated_at: '2026-01-01 12:00:05' })
+  await bash('casefile log T2 -k next "x"')
+  expect(w.opens).toEqual([{}])
+  w.isOpen = false
+  await bash('casefile log T2 -k next "y"')
+  expect(w.opens).toEqual([{}, {}])
+  w.runs.length = 0
+  await bash('git status')
+  expect(w.runs).toEqual([])
+})
+
+test('too narrow for opening by itself: told once', async ($, on) => {
+  const w = world(on)
+  w.isWide = false
+  for (const n of [1, 2]) {
+    await $.tool.call({ tool: 'Bash', command: `casefile log T2 "${n}"` })
+    await w.clock.settle()
+  }
+  expect(w.opens.length).toBe(2)
+  expect(w.toasts.length).toBe(1)
+})
+
+test('nothing happens where nothing draws', async ($, on) => {
+  const w = world(on)
+  w.hasSurface = false
+  await $.session.start({ ...START, surface: null, isInteractive: false })
+  await $.tool.call({ tool: 'Bash', command: 'casefile log T2 "x"' })
+  await w.clock.advance(60000)
+  expect(w.runs).toEqual([])
+  expect(w.opens).toEqual([])
+})
 ```

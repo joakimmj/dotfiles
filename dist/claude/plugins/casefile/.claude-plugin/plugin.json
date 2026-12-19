@@ -1,6 +1,6 @@
 {
   "name": "casefile",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Durable case/task/workspace/log memory (SQLite + FTS5) shared by Claude Code sessions: resume, plans, task claims.",
   "author": {
     "name": "zero_ir",

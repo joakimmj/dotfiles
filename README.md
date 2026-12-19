@@ -14,6 +14,7 @@ tangled with the CLI tool [md-tangle][1].
 * [claude](configurations/claude_config.md)
     * [no-fluff plugin](configurations/claude_no_fluff.md)
     * [casefile plugin](configurations/claude_casefile.md)
+        * [pane](configurations/claude_casefile_view.md)
         * [tests](configurations/claude_casefile_test.md)
     * [scribe plugin](configurations/claude_scribe.md)
         * [handover skill](configurations/claude_scribe_handover.md)
